@@ -2,7 +2,7 @@
 import http from 'node:http';
 import worker from './src/index.js';
 
-const port = Number(process.env.PORT) || 8788;
+const port = Number(process.env.PORT) || 8788, env = {...process.env};
 const server = http.createServer(async (req, res) => {
   try {
     const headers = new Headers();
@@ -13,7 +13,7 @@ const server = http.createServer(async (req, res) => {
       for await (const chunk of req) chunks.push(chunk);
       body = Buffer.concat(chunks);
     }
-    const response = await worker.fetch(new Request(`http://${req.headers.host || `127.0.0.1:${port}`}${req.url}`, {method: req.method, headers, body}));
+    const response = await worker.fetch(new Request(`http://${req.headers.host || `127.0.0.1:${port}`}${req.url}`, {method: req.method, headers, body}), env);
     res.writeHead(response.status, Object.fromEntries(response.headers));
     if (response.body) {
       const reader = response.body.getReader();

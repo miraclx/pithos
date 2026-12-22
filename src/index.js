@@ -67,6 +67,105 @@ export const md5Hex = (value) => hex(md5Bytes(value));
 
 function b64ToBytes(value) {return Uint8Array.from(atob(value), ch => ch.charCodeAt(0));}
 function bytesToB64(bytes) {let text = ''; for (const byte of bytes) text += String.fromCharCode(byte); return btoa(text);}
+function bytesToB64url(bytes) {return bytesToB64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');}
+function b64urlToBytes(value) {const b64 = String(value).replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - String(value).length % 4) % 4); return b64ToBytes(b64);}
+
+/* ---------- configuration (stateless, encrypted in the install URL) and relay signing ---------- */
+const privateIpv4 = host => {
+  const parts = host.split('.').map(Number);
+  if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) return true;
+  const [a, b, c] = parts;
+  return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168) || (a === 192 && b === 0 && c === 0) || a >= 224;
+};
+const privateIpv6 = host => {
+  const h = host.replace(/^\[|\]$/g, '').toLowerCase();
+  return h === '::' || h === '::1' || h.startsWith('::ffff:') || /^f[cd]/.test(h) || /^fe[89ab]/.test(h);
+};
+/* A relay base URL: https, no credentials/query/fragment; localhost or private IPs only when the deployment explicitly allows it. */
+export function cleanRelayUrl(value, {allowLocal = false} = {}) {
+  if (typeof value !== 'string' || value.length > 500) return null;
+  let url; try {url = new URL(value.trim());} catch {return null;}
+  if (url.username || url.password || url.search || url.hash || !url.hostname) return null;
+  const host = url.hostname.toLowerCase();
+  const local = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  if (url.protocol !== 'https:' && !(allowLocal && local && url.protocol === 'http:')) return null;
+  if (!allowLocal) {
+    if (local || host.endsWith('.local') || host.endsWith('.internal')) return null;
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(host) && privateIpv4(host)) return null;
+    if (host.includes(':') && privateIpv6(host)) return null;
+  }
+  return url.toString().replace(/\/+$/, '');
+}
+/* Config: {videoMode, relayUrl?, relaySecret?}. Relay is needed for lookup on hosts MovieBox blocks (Cloudflare Workers) and for
+   video relay; standalone Node needs neither and uses direct mode. */
+export function cleanConfig(value, {allowLocal = false} = {}) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const rawUrl = typeof value.relayUrl === 'string' ? value.relayUrl.trim() : '';
+  const rawSecret = typeof value.relaySecret === 'string' ? value.relaySecret : '';
+  if (!!rawUrl !== !!rawSecret) return null;
+  let relayUrl = '', relaySecret = '';
+  if (rawUrl) {
+    const cleanUrl = cleanRelayUrl(rawUrl, {allowLocal});
+    if (!cleanUrl || rawSecret.length > 1024 || /[\u0000-\u001f]/.test(rawSecret)) return null;
+    relayUrl = cleanUrl; relaySecret = rawSecret;
+  }
+  const videoMode = value.videoMode === undefined ? (relayUrl ? 'relay' : 'direct') : value.videoMode;
+  if (videoMode !== 'direct' && videoMode !== 'relay') return null;
+  if (videoMode === 'relay' && !relayUrl) return null;
+  return {videoMode, ...(relayUrl ? {relayUrl, relaySecret} : {})};
+}
+const configKey = async (env) => {
+  const raw = typeof env?.CONFIG_KEY === 'string' ? env.CONFIG_KEY : '';
+  if (!raw) return null;
+  const digest = await crypto.subtle.digest('SHA-256', enc(raw));
+  return crypto.subtle.importKey('raw', digest, {name: 'AES-GCM'}, false, ['encrypt', 'decrypt']);
+};
+export async function sealConfig(env, config) {
+  const allowLocal = env?.PITHOS_ALLOW_LOCAL_RELAY === '1', clean = cleanConfig(config, {allowLocal});
+  if (!clean) throw new Error('invalid configuration');
+  const key = await configKey(env); if (!key) throw new Error('CONFIG_KEY is not set');
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-GCM', iv}, key, enc(JSON.stringify({v: 1, ...clean}))));
+  const out = new Uint8Array(12 + sealed.length); out.set(iv); out.set(sealed, 12);
+  return bytesToB64url(out);
+}
+export async function openConfig(env, token) {
+  if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{20,4096}$/.test(token)) return null;
+  const key = await configKey(env).catch(() => null); if (!key) return null;
+  try {
+    const bytes = b64urlToBytes(token);
+    if (bytes.length < 12 + 16) return null;
+    const plain = await crypto.subtle.decrypt({name: 'AES-GCM', iv: bytes.subarray(0, 12)}, key, bytes.subarray(12));
+    const got = JSON.parse(new TextDecoder().decode(plain));
+    if (!got || got.v !== 1) return null;
+    return cleanConfig(got, {allowLocal: env?.PITHOS_ALLOW_LOCAL_RELAY === '1'});
+  } catch {return null;}
+}
+function envConfig(env = {}) {
+  const rawUrl = typeof env.RELAY_URL === 'string' ? env.RELAY_URL.trim() : '';
+  const rawSecret = typeof env.RELAY_SECRET === 'string' ? env.RELAY_SECRET : '';
+  if (!rawUrl && !rawSecret) return {videoMode: 'direct'};
+  const clean = cleanConfig({relayUrl: rawUrl, relaySecret: rawSecret, videoMode: env.PITHOS_VIDEO === 'direct' ? 'direct' : env.PITHOS_VIDEO === 'relay' ? 'relay' : undefined}, {allowLocal: env.PITHOS_ALLOW_LOCAL_RELAY === '1'});
+  if (!clean) {console.error('pithos env configuration is invalid'); return {videoMode: 'direct'};}
+  return clean;
+}
+const configContext = (config, cacheKey) => ({cacheKey, videoMode: config.videoMode, relay: config.relayUrl ? {url: config.relayUrl, secret: config.relaySecret} : null});
+/* Proteus capabilities: base64url(JSON claim) + '.' + base64url(HMAC-SHA256(secret, body)). Matches vectors/capability.json. */
+export async function signCapability(secret, claim) {
+  const body = bytesToB64url(enc(JSON.stringify(claim)));
+  const key = await crypto.subtle.importKey('raw', enc(secret), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc(body)));
+  return `${body}.${bytesToB64url(sig)}`;
+}
+async function relayFetch(ctx, url, init = {}) {
+  if (!ctx.relay) return fetch(url, init);
+  const method = (init.method || 'GET').toUpperCase(), headers = {};
+  if (init.headers) for (const [name, value] of new Headers(init.headers)) headers[name] = value;
+  const claim = {u: url, m: method, h: headers, exp: Math.floor(Date.now() / 1000) + 300};
+  const cap = await signCapability(ctx.relay.secret, claim);
+  return fetch(`${ctx.relay.url}/s/${cap}`, {method, body: init.body, signal: init.signal});
+}
 export function hmacMd5B64(key, message) {
   const k = key.length > 64 ? md5Bytes(key) : key, data = enc(message);
   const inner = new Uint8Array(64 + data.length), outer = new Uint8Array(64 + 16);
@@ -79,7 +178,7 @@ const SECRET = b64ToBytes(MOBILE_SECRET_B64);
 /* ---------- MovieBox mobile API ---------- */
 let deviceId = '';
 const device = () => deviceId ||= Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
-let tokenCache = null, playerDomainCache = null, streamCache = new Map();
+const tokenCache = new Map(), playerDomainCache = new Map(), streamCache = new Map();
 
 function canonical(method, accept, contentType, path, pairs, body, ts) {
   const sorted = pairs.slice().sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
@@ -87,7 +186,7 @@ function canonical(method, accept, contentType, path, pairs, body, ts) {
   return [method.toUpperCase(), accept, contentType, body === null ? '' : String(enc(body).length), String(ts), body === null ? '' : md5Hex(body), query ? `${path}?${query}` : path].join('\n');
 }
 
-async function mobileRequest(host, path, {method = 'GET', params = null, body = null, token = null, timeout = WAIT} = {}) {
+async function mobileRequest(ctx, host, path, {method = 'GET', params = null, body = null, token = null, timeout = WAIT} = {}) {
   const pairs = Object.entries(params ?? {}).filter(([, value]) => value !== undefined && value !== null).map(([key, value]) => [key, String(value)]);
   const query = pairs.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
   const url = `${host}${path}${query ? `?${query}` : ''}`;
@@ -105,7 +204,7 @@ async function mobileRequest(host, path, {method = 'GET', params = null, body = 
     'x-client-status': '0',
   };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(url, {method, headers, body: bodyText ?? undefined, signal: AbortSignal.timeout(timeout)});
+  const res = await relayFetch(ctx, url, {method, headers, body: bodyText ?? undefined, signal: AbortSignal.timeout(timeout)});
   let json = null;
   try {json = await res.json();} catch {json = null;}
   let nextToken = null;
@@ -118,25 +217,26 @@ const TOKEN_WAYS = [
   [TOKEN_HOST, TOKEN_PATH, {tabId: 0, categoryType: '4516404531735022304', page: 1, perPage: 1}],
   ...MOBILE_HOSTS.map(host => [host, '/wefeed-mobile-bff/tab-operating', {page: 1, tabId: 0, version: ''}]),
 ];
-async function mobileToken(force = false) {
-  if (!force && tokenCache && Date.now() - tokenCache.at < 10 * 60 * 1000) return tokenCache.token;
+async function mobileToken(ctx, force = false) {
+  const cached = tokenCache.get(ctx.cacheKey);
+  if (!force && cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.token;
   for (const [host, path, params] of TOKEN_WAYS) {
-    const got = await mobileRequest(host, path, {params}).catch(() => null);
-    if (got?.token) {tokenCache = {token: got.token, at: Date.now()}; return got.token;}
+    const got = await mobileRequest(ctx, host, path, {params}).catch(() => null);
+    if (got?.token) {tokenCache.set(ctx.cacheKey, {token: got.token, at: Date.now()}); return got.token;}
   }
-  return tokenCache?.token ?? null;
+  return cached?.token ?? null;
 }
 
-async function mobileApi(path, options = {}) {
-  let token = options.token ?? await mobileToken();
+async function mobileApi(ctx, path, options = {}) {
+  let token = options.token ?? await mobileToken(ctx);
   for (let attempt = 0; attempt < 2; attempt++) {
     const hosts = options.hosts ?? MOBILE_HOSTS;
     for (let h = 0; h < hosts.length; h++) {
       const host = hosts[(h + (options.ring ?? 0)) % hosts.length];
       try {
-        const got = await mobileRequest(host, path, {...options, token});
+        const got = await mobileRequest(ctx, host, path, {...options, token});
         if (got.status === 407 || got.status === 441 || got.status === 401) {
-          if (attempt === 0) {token = await mobileToken(true); break;}
+          if (attempt === 0) {token = await mobileToken(ctx, true); break;}
         }
         if (got.status === 200 && got.json?.data) return got.json.data;
         if (got.status === 200) return got.json;
@@ -147,8 +247,8 @@ async function mobileApi(path, options = {}) {
   return null;
 }
 
-export async function searchMovieBox(keyword) {
-  const data = await mobileApi('/wefeed-mobile-bff/subject-api/search/v2', {method: 'POST', body: {page: 1, perPage: 20, keyword, restrictKid: 1}});
+export async function searchMovieBox(ctx, keyword) {
+  const data = await mobileApi(ctx, '/wefeed-mobile-bff/subject-api/search/v2', {method: 'POST', body: {page: 1, perPage: 20, keyword, restrictKid: 1}});
   if (!data) return [];
   const groups = data.results ?? data.items ?? [];
   if (!Array.isArray(groups)) return [];
@@ -171,8 +271,8 @@ function webHeaders(token, referer) {
   return headers;
 }
 
-async function webGet(path, {token = null, referer = null, timeout = WAIT} = {}) {
-  const res = await fetch(`${H5_BASE}${path}`, {headers: webHeaders(token, referer), signal: AbortSignal.timeout(timeout)});
+async function webGet(ctx, path, {token = null, referer = null, timeout = WAIT} = {}) {
+  const res = await relayFetch(ctx, `${H5_BASE}${path}`, {headers: webHeaders(token, referer), signal: AbortSignal.timeout(timeout)});
   let json = null;
   try {json = await res.json();} catch {json = null;}
   let nextToken = token;
@@ -180,12 +280,13 @@ async function webGet(path, {token = null, referer = null, timeout = WAIT} = {})
   return {status: res.status, json, token: nextToken};
 }
 
-async function playerDomain(token) {
-  if (playerDomainCache && Date.now() - playerDomainCache.at < 60 * 60 * 1000) return playerDomainCache.domain;
+async function playerDomain(ctx, token) {
+  const cached = playerDomainCache.get(ctx.cacheKey);
+  if (cached && Date.now() - cached.at < 60 * 60 * 1000) return cached.domain;
   try {
-    const got = await webGet('/media-player/get-domain', {token, timeout: 5000});
+    const got = await webGet(ctx, '/media-player/get-domain', {token, timeout: 5000});
     const data = got.json?.data, domain = typeof data === 'string' && /^https?:\/\//.test(data) ? data.replace(/\/+$/, '') : null;
-    if (domain) {playerDomainCache = {domain, at: Date.now()}; return domain;}
+    if (domain) {playerDomainCache.set(ctx.cacheKey, {domain, at: Date.now()}); return domain;}
   } catch { /* fall through */ }
   return SITE_ORIGIN;
 }
@@ -252,7 +353,7 @@ function formatSize(value) {
   return `${Math.max(1, Math.round(n / 1024 ** 2))} MB`;
 }
 
-export function streamsFromPlay(playData, {isSeries = false, season = 0, episode = 0} = {}) {
+function candidateStreams(playData, {isSeries = false, season = 0, episode = 0} = {}) {
   const streams = [];
   const add = (entry, fallbackFormat = '') => {
     if (!entry || typeof entry !== 'object') return;
@@ -273,13 +374,7 @@ export function streamsFromPlay(playData, {isSeries = false, season = 0, episode
     else if (signKey && signValue) request[signKey] = String(signValue);
     const bits = [quality, format, codec, size].filter(Boolean);
     const title = bits.length ? bits.join(' · ') : (isSeries ? `S${season}E${episode}` : 'Film');
-    streams.push({
-      name: 'Pithos',
-      title,
-      description: `MovieBox · ${title}`,
-      url,
-      behaviorHints: {proxyHeaders: {request}},
-    });
+    streams.push({name: 'Pithos', title, description: `MovieBox · ${title}`, url, request});
   };
   for (const item of Array.isArray(playData?.streams) ? playData.streams : []) add(item, 'MP4');
   for (const item of Array.isArray(playData?.hls) ? playData.hls : []) add(item, 'HLS');
@@ -295,13 +390,25 @@ export function streamsFromPlay(playData, {isSeries = false, season = 0, episode
   out.sort((a, b) => rank(b) - rank(a));
   return out;
 }
+export function streamsFromPlay(playData, opts = {}) {
+  return candidateStreams(playData, opts).map(({request, ...stream}) => ({...stream, behaviorHints: {proxyHeaders: {request}}}));
+}
+async function streamsForConfig(ctx, playData, opts) {
+  const base = candidateStreams(playData, opts);
+  if (ctx.videoMode !== 'relay' || !ctx.relay) return base.map(({request, ...stream}) => ({...stream, behaviorHints: {proxyHeaders: {request}}}));
+  const exp = Math.floor(Date.now() / 1000) + 7 * 86400;
+  return Promise.all(base.map(async ({request, ...stream}) => {
+    const cap = await signCapability(ctx.relay.secret, {u: stream.url, m: ['GET', 'HEAD'], h: request, exp});
+    return {...stream, url: `${ctx.relay.url}/s/${cap}`};
+  }));
+}
 
 /* ---------- the addon flow ---------- */
-async function streamsFor(type, rawId) {
+async function streamsFor(ctx, type, rawId) {
   const isSeries = type === 'series';
   const id = decodeURIComponent(rawId);
   if (!/^tt\d+(?::\d+:\d+)?$/i.test(id)) return [];
-  const cacheKey = `${type}:${id}`;
+  const cacheKey = `${ctx.cacheKey}|${type}:${id}`;
   const cached = streamCache.get(cacheKey);
   if (cached && Date.now() - cached.at < CACHE_MS) return cached.streams;
 
@@ -311,29 +418,29 @@ async function streamsFor(type, rawId) {
     season = Math.max(0, Number(parts[1]) || 1);
     episode = Math.max(0, Number(parts[2]) || 1);
   }
-  const [meta, token] = await Promise.all([cinemeta(type, id).catch(() => null), mobileToken().catch(() => null)]);
+  const [meta, token] = await Promise.all([cinemeta(type, id).catch(() => null), mobileToken(ctx).catch(() => null)]);
   if (!meta || !token) return [];
   const query = stripTitle(meta.name).slice(0, 80) || meta.name;
-  let candidates = await searchMovieBox(query).catch(() => []);
+  let candidates = await searchMovieBox(ctx, query).catch(() => []);
   let picked = pickCandidate(candidates, meta.name, meta.year, !isSeries);
   if (!picked) {
     const short = query.replace(/\b(?:2|3|4|5)\b/g, '').trim();
-    if (short && short !== query) {candidates = await searchMovieBox(short).catch(() => []); picked = pickCandidate(candidates, meta.name, meta.year, !isSeries);}
+    if (short && short !== query) {candidates = await searchMovieBox(ctx, short).catch(() => []); picked = pickCandidate(candidates, meta.name, meta.year, !isSeries);}
   }
   if (!picked) return [];
   const detailPath = detailPathOf(picked);
   if (!detailPath) return [];
   const [domain, detail] = await Promise.all([
-    playerDomain(token).catch(() => SITE_ORIGIN),
-    webGet(`/detail?detailPath=${encodeURIComponent(detailPath)}`, {token}).catch(() => null),
+    playerDomain(ctx, token).catch(() => SITE_ORIGIN),
+    webGet(ctx, `/detail?detailPath=${encodeURIComponent(detailPath)}`, {token}).catch(() => null),
   ]);
   const detailToken = detail?.token || token, subject = detail?.json?.data?.subject || {};
   const subjectId = String(subject.subjectId || picked.subjectId || '');
   if (!subjectId) return [];
   const referer = `${domain}/spa/videoPlayPage/movies/${detailPath}?id=${subjectId}&type=/movie/detail&detailSe=${isSeries ? season : 0}&detailEp=${isSeries ? episode : 0}&lang=en`;
   const qs = `subjectId=${encodeURIComponent(subjectId)}&se=${season}&ep=${episode}&detailPath=${encodeURIComponent(detailPath)}&host=${SITE_HOST}`;
-  const play = await webGet(`/subject/play?${qs}`, {token: detailToken, referer}).catch(() => null);
-  const streams = streamsFromPlay(play?.json?.data, {isSeries, season, episode});
+  const play = await webGet(ctx, `/subject/play?${qs}`, {token: detailToken, referer}).catch(() => null);
+  const streams = await streamsForConfig(ctx, play?.json?.data, {isSeries, season, episode});
   if (streamCache.size >= CACHE_MOST) streamCache.delete(streamCache.keys().next().value);
   streamCache.set(cacheKey, {at: Date.now(), streams});
   return streams;
@@ -341,24 +448,155 @@ async function streamsFor(type, rawId) {
 
 const cors = {'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET, OPTIONS'};
 const json = (status, body, more = {}) => new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json; charset=utf-8', ...cors, ...more}});
+const manifestFor = (configurable) => ({...MANIFEST, behaviorHints: {...MANIFEST.behaviorHints, configurable: !!configurable}});
+const escapeHtml = (value) => String(value).replace(/[&<>"']/g, ch => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[ch]));
+const pageHtml = (title, body) => `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title>
+<style>
+:root {color-scheme: light dark; --bg: #0d0e12; --card: #171922; --line: #2a2e3d; --text: #eef0f6; --muted: #9aa1b5; --accent: #7c9cff; --ok: #6fd39b; --bad: #ff8a8a; --btn: #24283a; --field: #10121a;}
+@media (prefers-color-scheme: light) {:root {--bg: #f5f6fa; --card: #fff; --line: #dde1ea; --text: #181b24; --muted: #5f677c; --accent: #365fd6; --ok: #197a4c; --bad: #b32626; --btn: #eef1f7; --field: #fff;}}
+* {box-sizing: border-box} body {margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, -apple-system, Segoe UI, sans-serif}
+main {max-width: 760px; margin: 0 auto; padding: 32px 20px 48px} h1 {font-size: 34px; margin: 0 0 6px} h2 {font-size: 21px; margin: 0 0 8px} p {margin: 8px 0} .muted {color: var(--muted); font-size: 14px}
+.card {background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; margin: 16px 0}
+label {display: block; font-weight: 600; font-size: 14px; margin: 12px 0 5px} input[type=text], input[type=password], input[type=url] {width: 100%; padding: 11px 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--field); color: var(--text); font: inherit}
+fieldset {border: 0; padding: 0; margin: 16px 0 0} legend {font-weight: 600; font-size: 14px; margin-bottom: 8px} .choice {display: flex; gap: 9px; align-items: flex-start; font-weight: 400; margin: 8px 0; padding: 0} .choice input {margin-top: 4px} .choice span {font-size: 14px} .choice small {display: block; color: var(--muted)}
+.actions {display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 18px} button, .button {display: inline-flex; align-items: center; justify-content: center; padding: 10px 15px; border-radius: 9px; border: 1px solid var(--line); background: var(--btn); color: var(--text); font: inherit; font-size: 14px; font-weight: 600; text-decoration: none; cursor: pointer}
+button.primary, .button.primary {background: var(--accent); border-color: var(--accent); color: #fff} button:disabled {opacity: .55; cursor: default} code, .code {display: block; overflow-wrap: anywhere; padding: 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--field); font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace}
+.status {min-height: 22px; margin-top: 10px; font-size: 14px; color: var(--muted)} .status.ok {color: var(--ok)} .status.bad {color: var(--bad)} .warn {color: var(--bad); font-size: 14px} a {color: var(--accent)}
+</style></head><body><main>${body}</main></body></html>`;
 
-export default {
-  async fetch(request) {
-    if (request.method === 'OPTIONS') return new Response(null, {status: 204, headers: cors});
-    if (request.method !== 'GET' && request.method !== 'HEAD') return json(405, {error: 'Method not allowed'});
-    const url = new URL(request.url), path = url.pathname.replace(/\/+$/, '');
-    if (path === '' || path === '/') return json(200, {name: MANIFEST.name, manifest: '/manifest.json', stream: '/stream/{type}/{id}.json', health: '/healthz'});
-    if (path === '/healthz') return new Response('ok', {status: 200, headers: {'content-type': 'text/plain', ...cors}});
-    if (path === '/manifest.json') return json(200, MANIFEST, {'cache-control': 'public, max-age=3600'});
-    const match = /^\/stream\/(movie|series)\/(.+)\.json$/.exec(path);
-    if (!match) return json(404, {error: 'Not found'});
-    const [, type, rawId] = match;
+function renderConfigure(env, {values = {}, message = '', status = 200} = {}) {
+  const relayUrl = typeof values.relayUrl === 'string' ? values.relayUrl : '';
+  const mode = values.videoMode === 'direct' ? 'direct' : 'relay';
+  const result = status === 200 ? '' : `<p class="warn" role="alert">${escapeHtml(message)}</p>`;
+  const noKey = !env?.CONFIG_KEY ? '<p class="warn">This deployment has no <code>CONFIG_KEY</code> secret, so it cannot make private install links yet. Set it with <code>wrangler secret put CONFIG_KEY</code>, or use the plain <code>/manifest.json</code> with deployment environment variables.</p>' : '';
+  const html = pageHtml('Pithos configuration', `
+<h1>Pithos</h1>
+<p class="muted">MovieBox streams for Stremio. Configure a relay for MovieBox lookups and video, then copy your private addon link.</p>
+${result}${noKey}
+<form class="card" method="post" action="/configure" id="configure-form">
+  <h2>Proteus relay</h2>
+  <p class="muted">Required for lookup on Cloudflare Workers. Leave blank for a standalone Node host that can reach MovieBox directly.</p>
+  <label for="relay-url">Relay URL</label>
+  <input id="relay-url" name="relayUrl" type="url" inputmode="url" autocomplete="off" placeholder="https://your-proteus-host" value="${escapeHtml(relayUrl)}">
+  <label for="relay-secret">Shared secret</label>
+  <input id="relay-secret" name="relaySecret" type="password" autocomplete="off" placeholder="RELAY_SECRET on your Proteus node">
+  <button type="button" id="test-relay" style="margin-top:12px">Test connection</button>
+  <div id="relay-status" class="status" role="status" aria-live="polite"></div>
+  <fieldset>
+    <legend>Video links</legend>
+    <label class="choice"><input type="radio" name="videoMode" value="relay"${mode === 'relay' ? ' checked' : ''}><span>Relay through Proteus<small>Works in every app; video uses your relay's bandwidth.</small></span></label>
+    <label class="choice"><input type="radio" name="videoMode" value="direct"${mode === 'direct' ? ' checked' : ''}><span>Direct CDN links<small>Only for apps that honour required headers (AIOStreams app, Odin).</small></span></label>
+  </fieldset>
+  <div class="actions"><button class="primary" type="submit">Make addon link</button></div>
+</form>
+<script>
+(() => {
+  const button = document.getElementById('test-relay'), status = document.getElementById('relay-status');
+  button.addEventListener('click', async () => {
+    status.textContent = 'Checking relay…'; status.className = 'status';
     try {
-      const streams = await streamsFor(type, rawId);
+      const res = await fetch('/configure/test', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({relayUrl: document.getElementById('relay-url').value})});
+      const got = await res.json().catch(() => ({ok: false, error: 'The relay did not answer.'}));
+      status.textContent = got.ok ? 'Relay answered ok on /healthz.' : (got.error || 'The relay did not answer ok.');
+      status.className = 'status ' + (got.ok ? 'ok' : 'bad');
+    } catch {status.textContent = 'Could not test the relay from this page.'; status.className = 'status bad';}
+  });
+})();
+</script>`);
+  return new Response(html, {status, headers: {'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store'}});
+}
+function renderInstalled(manifestUrl) {
+  const url = new URL(manifestUrl), stremio = `stremio://${url.host}${url.pathname}${url.search}`;
+  return new Response(pageHtml('Pithos link ready', `
+<h1>Pithos link ready</h1>
+<p>Keep this link private: its path holds your encrypted relay configuration.</p>
+<div class="card"><code id="install-url">${escapeHtml(manifestUrl)}</code>
+<div class="actions"><button class="primary" id="copy-link" type="button">Copy link</button><a class="button" href="${escapeHtml(stremio)}">Install in Stremio</a><a class="button" href="${escapeHtml(manifestUrl)}" target="_blank" rel="noreferrer">Open manifest</a></div></div>
+<p class="muted">To change the relay or video mode, make a new link. Plain <a href="/manifest.json">/manifest.json</a> stays available for deployment environment configuration.</p>
+<p><a href="/configure">Make another link</a></p>
+<script>
+document.getElementById('copy-link').addEventListener('click', async () => {
+  const button = this, status = document.createElement('span'); status.className = 'muted'; status.setAttribute('role', 'status');
+  try {await navigator.clipboard.writeText(document.getElementById('install-url').textContent); status.textContent = 'Copied'; button.textContent = 'Copied';}
+  catch {status.textContent = 'Select the link above and copy it.'; button.textContent = 'Copy link';}
+  button.insertAdjacentElement('afterend', status);
+});
+</script>`), {status: 200, headers: {'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store'}});
+}
+async function configureTest(request, env) {
+  const text = await request.text();
+  if (text.length > 12000) return json(413, {ok: false, error: 'That request is too large.'});
+  let body; try {body = JSON.parse(text);} catch {return json(400, {ok: false, error: 'Send a JSON request.'});}
+  const rawUrl = typeof body?.relayUrl === 'string' ? body.relayUrl.trim() : '';
+  const relayUrl = cleanRelayUrl(rawUrl, {allowLocal: env?.PITHOS_ALLOW_LOCAL_RELAY === '1'});
+  if (!relayUrl) return json(400, {ok: false, error: 'Enter a valid https relay URL (no localhost or private address).'});
+  try {
+    const res = await fetch(`${relayUrl}/healthz`, {signal: AbortSignal.timeout(5000)});
+    const said = (await res.text().catch(() => '')).trim();
+    if (!res.ok || said !== 'ok') return json(502, {ok: false, error: 'The relay answered, but /healthz did not return ok.'});
+    return json(200, {ok: true});
+  } catch {return json(502, {ok: false, error: 'The relay did not answer at /healthz.'});}
+}
+async function configureInstall(request, env, origin) {
+  if (!env?.CONFIG_KEY) return renderConfigure(env, {status: 500, message: 'This deployment has no CONFIG_KEY secret. Set CONFIG_KEY and try again.'});
+  const text = await request.text();
+  if (text.length > 20000) return renderConfigure(env, {status: 413, message: 'That form is too large.'});
+  const form = new URLSearchParams(text);
+  const relayUrl = (form.get('relayUrl') ?? '').trim(), relaySecret = form.get('relaySecret') ?? '', videoMode = form.get('videoMode') === 'direct' ? 'direct' : 'relay';
+  const clean = cleanConfig({relayUrl, relaySecret, videoMode}, {allowLocal: env.PITHOS_ALLOW_LOCAL_RELAY === '1'});
+  if (!clean) return renderConfigure(env, {status: 400, message: 'Check the relay URL and shared secret. Relay video needs a relay; direct video can run without one.', values: {relayUrl, videoMode}});
+  let token;
+  try {token = await sealConfig(env, clean);} catch {return renderConfigure(env, {status: 500, message: 'Could not make the link. Check CONFIG_KEY and try again.', values: {relayUrl, videoMode}});}
+  const manifestUrl = `${origin}/c/${token}/manifest.json`;
+  return renderInstalled(manifestUrl);
+}
+async function handleRequest(request, env = {}) {
+  const method = request.method.toUpperCase();
+  if (method === 'OPTIONS') return new Response(null, {status: 204, headers: cors});
+  const url = new URL(request.url), path = url.pathname.replace(/\/+$/, '');
+
+  if (path === '/configure/test') {
+    if (method !== 'POST') return json(405, {error: 'Method not allowed'});
+    return configureTest(request, env);
+  }
+  if (path === '/configure') {
+    if (method === 'POST') return configureInstall(request, env, url.origin);
+    if (method !== 'GET' && method !== 'HEAD') return json(405, {error: 'Method not allowed'});
+    return renderConfigure(env);
+  }
+  if (method !== 'GET' && method !== 'HEAD') return json(405, {error: 'Method not allowed'});
+
+  if (path === '' || path === '/') return json(200, {name: MANIFEST.name, manifest: '/manifest.json', ...(env.CONFIG_KEY ? {configure: '/configure'} : {}), stream: '/stream/{type}/{id}.json', health: '/healthz'});
+  if (path === '/healthz') return new Response('ok', {status: 200, headers: {'content-type': 'text/plain', ...cors}});
+
+  const configured = /^\/c\/([A-Za-z0-9_-]+)(\/.*)?$/.exec(path);
+  if (configured) {
+    const token = configured[1], sub = configured[2] || '';
+    const config = await openConfig(env, token);
+    if (!config) return json(404, {error: 'Invalid configuration'});
+    if (sub === '/manifest.json') return json(200, manifestFor(false), {'cache-control': 'no-store'});
+    const match = /^\/stream\/(movie|series)\/(.+)\.json$/.exec(sub);
+    if (!match) return json(404, {error: 'Not found'});
+    try {
+      const streams = await streamsFor(configContext(config, `c:${token}`), match[1], match[2]);
       return json(200, {streams}, {'cache-control': 'no-store'});
     } catch (error) {
       console.error('pithos stream failed', error instanceof Error ? error.message : String(error));
-      return json(200, {streams: []});
+      return json(200, {streams: []}, {'cache-control': 'no-store'});
     }
-  },
-};
+  }
+
+  if (path === '/manifest.json') return json(200, manifestFor(!!env.CONFIG_KEY), {'cache-control': 'public, max-age=300'});
+  const match = /^\/stream\/(movie|series)\/(.+)\.json$/.exec(path);
+  if (!match) return json(404, {error: 'Not found'});
+  const [, type, rawId] = match;
+  try {
+    const cfg = envConfig(env), streams = await streamsFor(configContext(cfg, `env:${cfg.relayUrl ?? 'direct'}:${cfg.videoMode}`), type, rawId);
+    return json(200, {streams}, {'cache-control': 'no-store'});
+  } catch (error) {
+    console.error('pithos stream failed', error instanceof Error ? error.message : String(error));
+    return json(200, {streams: []});
+  }
+}
+export default {fetch: handleRequest};

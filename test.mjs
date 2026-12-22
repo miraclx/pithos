@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {createHash, createHmac} from 'node:crypto';
-import worker, {md5Hex, hmacMd5B64, pickCandidate, streamsFromPlay} from './src/index.js';
+import worker, {cleanConfig, cleanRelayUrl, hmacMd5B64, md5Hex, openConfig, pickCandidate, sealConfig, signCapability, streamsFromPlay} from './src/index.js';
 
 assert.equal(md5Hex('abc'), createHash('md5').update('abc').digest('hex'));
 assert.equal(md5Hex(''), 'd41d8cd98f00b204e9800998ecf8427e');
@@ -70,4 +70,98 @@ try {
   res = await worker.fetch(new Request('https://pithos.test/healthz'));
   assert.equal(await res.text(), 'ok');
 } finally {globalThis.fetch = realFetch;}
+
+// Proteus capability vector and encrypted stateless configuration.
+assert.equal(await signCapability('proteus-example-secret', {u: 'https://example.com/clip.mp4', m: 'GET', exp: 4102444800}),
+  'eyJ1IjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9jbGlwLm1wNCIsIm0iOiJHRVQiLCJleHAiOjQxMDI0NDQ4MDB9.ZYM0OcTJh9uMD33qB_HqlHD3q0_QYNHjcsp8-Dn4Rl8');
+const configEnv = {CONFIG_KEY: 'test config key, long enough'}, config = {relayUrl: 'https://proteus.test', relaySecret: 'relay-secret', videoMode: 'relay'};
+const token = await sealConfig(configEnv, config);
+assert.match(token, /^[A-Za-z0-9_-]+$/); assert.ok(!token.includes('relay-secret'));
+assert.deepEqual(await openConfig(configEnv, token), config);
+assert.equal(await openConfig({CONFIG_KEY: 'another key'}, token), null);
+assert.equal(await openConfig(configEnv, token.slice(0, -2) + 'AA'), null);
+assert.equal(await openConfig(configEnv, 'bad'), null);
+await assert.rejects(sealConfig(configEnv, {videoMode: 'relay'}));
+assert.equal(cleanRelayUrl('http://127.0.0.1:8787'), null);
+assert.equal(cleanRelayUrl('https://192.168.1.5'), null);
+assert.equal(cleanRelayUrl('https://localhost:8787'), null);
+assert.equal(cleanRelayUrl('http://127.0.0.1:8787', {allowLocal: true}), 'http://127.0.0.1:8787');
+assert.equal(cleanRelayUrl('https://relay.example/base/'), 'https://relay.example/base');
+assert.deepEqual(cleanConfig({relayUrl: 'https://relay.example', relaySecret: 's', videoMode: 'direct'}), {videoMode: 'direct', relayUrl: 'https://relay.example', relaySecret: 's'});
+assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'}), null);
+
+// Configure flow, encrypted path, relayed lookup, direct and relayed video, and env fallback.
+{
+  const mockCalls = [], relayed = [];
+  let configuredToken = '';
+  globalThis.fetch = async (url, init = {}) => {
+    const href = String(url), method = (init.method ?? 'GET').toUpperCase();
+    mockCalls.push({href, method});
+    const reply = (data, extra = {}) => new Response(JSON.stringify(data), {status: 200, headers: {'content-type': 'application/json', ...extra}});
+    const target = (at, headers, body) => {
+      if (at.includes('/meta/movie/tt99999999.json')) return reply({meta: {name: 'Mock Film', releaseInfo: '2026'}});
+      if (at.includes('apig.inmoviebox.com')) return reply({}, {'x-user': JSON.stringify({token: 'tok-1'})});
+      if (at.includes('/subject-api/search/v2')) return reply({data: {results: [{subjects: [{subjectType: 1, title: 'Mock Film', releaseDate: '2026-02-01', subjectId: '42', detailUrl: 'https://movie-box.co/detail/mock-film-abc123'}]}]}});
+      if (at.includes('/media-player/get-domain')) return reply({data: 'https://moviebox.ph'});
+      if (at.includes('/detail?detailPath=mock-film-abc123')) return reply({data: {subject: {subjectId: '42', title: 'Mock Film'}}}, {'x-user': JSON.stringify({token: 'tok-2'})});
+      if (at.includes('/subject/play')) return reply({data: {streams: [{url: 'https://cdn.test/mock.mp4', resolutions: '1080', format: 'MP4', size: '1000000000', duration: 6000, codecName: 'h264'}]}});
+      throw new Error('unexpected target fetch ' + at);
+    };
+    if (href === 'https://proteus.test/healthz') return new Response('ok');
+    if (href.startsWith('https://proteus.test/s/')) {
+      const cap = href.slice('https://proteus.test/s/'.length), [body, signature] = cap.split('.');
+      assert.equal(createHmac('sha256', 'relay-secret').update(body).digest('base64url'), signature, 'capability is signed for the relay secret');
+      const claim = JSON.parse(Buffer.from(body, 'base64url').toString());
+      assert.equal(claim.m, method);
+      if (claim.h?.authorization) relayed.push({claim, headers: claim.h});
+      return target(claim.u, claim.h ?? {}, init.body);
+    }
+    if (href.startsWith('https://pithos.test/')) throw new Error('local request went through fetch: ' + href);
+    return target(href, init.headers, init.body);
+  };
+  try {
+    let res = await worker.fetch(new Request('https://pithos.test/configure'), configEnv);
+    assert.equal(res.status, 200); let html = await res.text();
+    assert.ok(html.includes('Proteus relay') && html.includes('name="relayUrl"') && html.includes('id="test-relay"'));
+    res = await worker.fetch(new Request('https://pithos.test/configure/test', {method: 'POST', body: JSON.stringify({relayUrl: 'https://proteus.test'})}), configEnv);
+    assert.deepEqual([res.status, await res.json()], [200, {ok: true}]);
+    res = await worker.fetch(new Request('https://pithos.test/configure/test', {method: 'POST', body: JSON.stringify({relayUrl: 'https://127.0.0.1'})}), configEnv);
+    assert.equal(res.status, 400);
+    res = await worker.fetch(new Request('https://pithos.test/configure', {method: 'POST', body: new URLSearchParams({relayUrl: 'https://proteus.test', relaySecret: 'relay-secret', videoMode: 'relay'})}), configEnv);
+    assert.equal(res.status, 200); html = await res.text();
+    const found = /https:\/\/pithos\.test\/c\/([A-Za-z0-9_-]+)\/manifest\.json/.exec(html); assert.ok(found, 'install link shown');
+    configuredToken = found[1];
+    res = await worker.fetch(new Request(`https://pithos.test/c/${configuredToken}/manifest.json`), configEnv);
+    assert.equal(res.status, 200); const manifest = await res.json(); assert.equal(manifest.name, 'Pithos'); assert.equal(manifest.behaviorHints.configurable, false);
+    res = await worker.fetch(new Request(`https://pithos.test/c/${configuredToken}/stream/movie/tt99999999.json`), configEnv);
+    assert.equal(res.status, 200); let streams = (await res.json()).streams; assert.equal(streams.length, 1);
+    assert.ok(streams[0].url.startsWith('https://proteus.test/s/'), 'video relayed when videoMode is relay');
+    assert.equal(streams[0].behaviorHints, undefined);
+    const videoClaim = JSON.parse(Buffer.from(streams[0].url.split('/s/')[1].split('.')[0], 'base64url').toString());
+    assert.equal(videoClaim.u, 'https://cdn.test/mock.mp4'); assert.deepEqual(videoClaim.m, ['GET', 'HEAD']); assert.equal(videoClaim.h.Referer, 'https://moviebox01.com/');
+    assert.ok(streams[0].url.includes('.'));
+    assert.ok(relayed.some(one => one.claim.u.includes('/subject-api/search/v2') && one.headers.authorization === 'Bearer tok-1'));
+    assert.ok(relayed.some(one => one.claim.u.includes('/subject/play') && one.headers.authorization === 'Bearer tok-2' && one.headers.referer.startsWith('https://moviebox.ph/spa/videoPlayPage/')));
+    assert.ok(!mockCalls.some(one => one.href.startsWith('https://apig.inmoviebox.com') || one.href.includes('/subject/play')), 'lookup never goes direct with a relay');
+    // Direct video with relayed lookup: headers hint stays, lookup still uses the relay; the same token works after changing mode only through a new token.
+    const directToken = await sealConfig(configEnv, {...config, videoMode: 'direct'});
+    res = await worker.fetch(new Request(`https://pithos.test/c/${directToken}/stream/movie/tt99999999.json`), configEnv);
+    streams = (await res.json()).streams;
+    assert.equal(streams[0].url, 'https://cdn.test/mock.mp4');
+    assert.deepEqual(streams[0].behaviorHints.proxyHeaders.request, {Referer: 'https://moviebox01.com/'});
+    assert.ok(relayed.some(one => one.claim.u.includes('/detail?detailPath=')), 'lookup still relayed in direct video mode');
+    // Bad tokens and missing config key.
+    assert.equal((await worker.fetch(new Request('https://pithos.test/c/not-a-token/manifest.json'), configEnv)).status, 404);
+    assert.equal((await worker.fetch(new Request('https://pithos.test/c/not-a-token/stream/movie/tt99999999.json'), configEnv)).status, 404);
+    assert.equal((await worker.fetch(new Request('https://pithos.test/configure', {method: 'POST', body: new URLSearchParams({videoMode: 'direct'})}), {})).status, 500);
+    // Environment fallback: plain manifest is configurable when CONFIG_KEY is set, and relay env applies without a token.
+    const env = {CONFIG_KEY: 'key', RELAY_URL: 'https://proteus.test', RELAY_SECRET: 'relay-secret', PITHOS_VIDEO: 'direct'};
+    res = await worker.fetch(new Request('https://pithos.test/manifest.json'), env);
+    assert.equal((await res.json()).behaviorHints.configurable, true);
+    res = await worker.fetch(new Request('https://pithos.test/stream/movie/tt99999999.json'), env);
+    streams = (await res.json()).streams; assert.equal(streams[0].url, 'https://cdn.test/mock.mp4');
+    assert.deepEqual(streams[0].behaviorHints.proxyHeaders.request, {Referer: 'https://moviebox01.com/'});
+  } finally {globalThis.fetch = realFetch;}
+}
+
 console.log('pithos tests passed');
