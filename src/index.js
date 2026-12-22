@@ -114,10 +114,16 @@ async function mobileRequest(host, path, {method = 'GET', params = null, body = 
 }
 
 // A token request that keeps the token, with one retry ring across the API hosts.
+const TOKEN_WAYS = [
+  [TOKEN_HOST, TOKEN_PATH, {tabId: 0, categoryType: '4516404531735022304', page: 1, perPage: 1}],
+  ...MOBILE_HOSTS.map(host => [host, '/wefeed-mobile-bff/tab-operating', {page: 1, tabId: 0, version: ''}]),
+];
 async function mobileToken(force = false) {
   if (!force && tokenCache && Date.now() - tokenCache.at < 10 * 60 * 1000) return tokenCache.token;
-  const got = await mobileRequest(TOKEN_HOST, TOKEN_PATH, {params: {tabId: 0, categoryType: '4516404531735022304', page: 1, perPage: 1}}).catch(() => null);
-  if (got?.token) {tokenCache = {token: got.token, at: Date.now()}; return got.token;}
+  for (const [host, path, params] of TOKEN_WAYS) {
+    const got = await mobileRequest(host, path, {params}).catch(() => null);
+    if (got?.token) {tokenCache = {token: got.token, at: Date.now()}; return got.token;}
+  }
   return tokenCache?.token ?? null;
 }
 
