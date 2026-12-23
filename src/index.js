@@ -399,13 +399,15 @@ async function streamsForConfig(ctx, playData, opts) {
 }
 
 /* ---------- the addon flow ---------- */
-async function streamsFor(ctx, type, rawId) {
+async function streamsFor(ctx, type, rawId, timings = []) {
   const isSeries = type === 'series';
   const id = decodeURIComponent(rawId);
   if (!/^tt\d+(?::\d+:\d+)?$/i.test(id)) return [];
   const cacheKey = `${ctx.cacheKey}|${type}:${id}`;
   const cached = streamCache.get(cacheKey);
-  if (cached && Date.now() - cached.at < CACHE_MS) return cached.streams;
+  if (cached && Date.now() - cached.at < CACHE_MS) {timings.push('cache;dur=0;desc=hit'); return cached.streams;}
+  timings.push('cache;dur=0;desc=miss');
+  const timed = async (name, work) => {const started = performance.now(); try {return await work();} finally {timings.push(`${name};dur=${Math.round(performance.now() - started)}`);}};
 
   let season = 0, episode = 0;
   if (isSeries) {
@@ -413,29 +415,32 @@ async function streamsFor(ctx, type, rawId) {
     season = Math.max(0, Number(parts[1]) || 1);
     episode = Math.max(0, Number(parts[2]) || 1);
   }
-  const [meta, token] = await Promise.all([cinemeta(type, id).catch(() => null), mobileToken(ctx).catch(() => null)]);
+  const [meta, token] = await Promise.all([
+    timed('cinemeta', () => cinemeta(type, id).catch(() => null)),
+    timed('token', () => mobileToken(ctx).catch(() => null)),
+  ]);
   if (!meta || !token) return [];
   const query = stripTitle(meta.name).slice(0, 80) || meta.name;
-  let candidates = await searchMovieBox(ctx, query).catch(() => []);
+  let candidates = await timed('search', () => searchMovieBox(ctx, query).catch(() => []));
   let picked = pickCandidate(candidates, meta.name, meta.year, !isSeries);
   if (!picked) {
     const short = query.replace(/\b(?:2|3|4|5)\b/g, '').trim();
-    if (short && short !== query) {candidates = await searchMovieBox(ctx, short).catch(() => []); picked = pickCandidate(candidates, meta.name, meta.year, !isSeries);}
+    if (short && short !== query) {candidates = await timed('search2', () => searchMovieBox(ctx, short).catch(() => [])); picked = pickCandidate(candidates, meta.name, meta.year, !isSeries);}
   }
   if (!picked) return [];
   const detailPath = detailPathOf(picked);
   if (!detailPath) return [];
   const [domain, detail] = await Promise.all([
-    playerDomain(ctx, token).catch(() => SITE_ORIGIN),
-    webGet(ctx, `/detail?detailPath=${encodeURIComponent(detailPath)}`, {token}).catch(() => null),
+    timed('domain', () => playerDomain(ctx, token).catch(() => SITE_ORIGIN)),
+    timed('detail', () => webGet(ctx, `/detail?detailPath=${encodeURIComponent(detailPath)}`, {token}).catch(() => null)),
   ]);
   const detailToken = detail?.token || token, subject = detail?.json?.data?.subject || {};
   const subjectId = String(subject.subjectId || picked.subjectId || '');
   if (!subjectId) return [];
   const referer = `${domain}/spa/videoPlayPage/movies/${detailPath}?id=${subjectId}&type=/movie/detail&detailSe=${isSeries ? season : 0}&detailEp=${isSeries ? episode : 0}&lang=en`;
   const qs = `subjectId=${encodeURIComponent(subjectId)}&se=${season}&ep=${episode}&detailPath=${encodeURIComponent(detailPath)}&host=${SITE_HOST}`;
-  const play = await webGet(ctx, `/subject/play?${qs}`, {token: detailToken, referer}).catch(() => null);
-  const streams = await streamsForConfig(ctx, play?.json?.data, {isSeries, season, episode});
+  const play = await timed('play', () => webGet(ctx, `/subject/play?${qs}`, {token: detailToken, referer}).catch(() => null));
+  const streams = await timed('sign', () => streamsForConfig(ctx, play?.json?.data, {isSeries, season, episode}));
   if (streamCache.size >= CACHE_MOST) streamCache.delete(streamCache.keys().next().value);
   streamCache.set(cacheKey, {at: Date.now(), streams});
   return streams;
@@ -573,9 +578,11 @@ async function handleRequest(request, env = {}) {
     if (sub === '/manifest.json') return json(200, manifestFor(false), {'cache-control': 'no-store'});
     const match = /^\/stream\/(movie|series)\/(.+)\.json$/.exec(sub);
     if (!match) return json(404, {error: 'Not found'});
+    const timings = [], started = performance.now();
     try {
-      const streams = await streamsFor(configContext(config, `c:${token}`), match[1], match[2]);
-      return json(200, {streams}, {'cache-control': 'no-store'});
+      const streams = await streamsFor(configContext(config, `c:${token}`), match[1], match[2], timings);
+      const total = Math.round(performance.now() - started);
+      return json(200, {streams}, {'cache-control': 'no-store', 'server-timing': [...timings, `total;dur=${total}`].join(', ')});
     } catch (error) {
       console.error('pithos stream failed', error instanceof Error ? error.message : String(error));
       return json(200, {streams: []}, {'cache-control': 'no-store'});

@@ -56,6 +56,8 @@ try {
   assert.deepEqual(manifest.resources, ['stream']);
   res = await worker.fetch(new Request(`https://pithos.test/c/${directToken}/stream/movie/tt99999999.json`), testEnv);
   assert.equal(res.status, 200);
+  const timing = res.headers.get('server-timing') ?? '';
+  for (const stage of ['cache;', 'cinemeta;', 'token;', 'search;', 'domain;', 'detail;', 'play;', 'sign;', 'total;']) assert.ok(timing.includes(stage), `${stage} in ${timing}`);
   const body = await res.json();
   assert.equal(body.streams.length, 1);
   assert.equal(body.streams[0].url, 'https://cdn.test/mock.mp4');
