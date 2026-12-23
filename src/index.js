@@ -6,7 +6,7 @@ const MANIFEST = {
   id: 'org.aiohub.pithos',
   version: '1.0.0',
   name: 'Pithos',
-  description: 'MovieBox streams, played in your own player.',
+  description: 'MovieBox streams for Stremio.',
   resources: ['stream'],
   types: ['movie', 'series'],
   idPrefixes: ['tt'],
