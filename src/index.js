@@ -6,7 +6,7 @@ const MANIFEST = {
   id: 'org.aiohub.pithos',
   version: '1.0.0',
   name: 'Pithos',
-  description: 'MovieBox streams. Direct CDN links with the Referer they require.',
+  description: 'MovieBox streams, played in your own player.',
   resources: ['stream'],
   types: ['movie', 'series'],
   idPrefixes: ['tt'],
