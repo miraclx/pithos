@@ -45,13 +45,15 @@ globalThis.fetch = async (url, init = {}) => {
   if (href.includes('/subject/play')) return json({data: {streams: [{url: 'https://cdn.test/mock.mp4', resolutions: '1080', format: 'MP4', size: '1000000000', duration: 6000, codecName: 'h264'}]}});
   throw new Error('unexpected fetch ' + href);
 };
+const testEnv = {CONFIG_KEY: 'test-key'}, directToken = await sealConfig(testEnv, {videoMode: 'direct'});
 try {
-  let res = await worker.fetch(new Request('https://pithos.test/manifest.json'));
+  let res = await worker.fetch(new Request(`https://pithos.test/c/${directToken}/manifest.json`), testEnv);
   assert.equal(res.status, 200);
   const manifest = await res.json();
   assert.equal(manifest.name, 'Pithos');
+  assert.equal(manifest.behaviorHints.configurable, false);
   assert.deepEqual(manifest.resources, ['stream']);
-  res = await worker.fetch(new Request('https://pithos.test/stream/movie/tt99999999.json'));
+  res = await worker.fetch(new Request(`https://pithos.test/c/${directToken}/stream/movie/tt99999999.json`), testEnv);
   assert.equal(res.status, 200);
   const body = await res.json();
   assert.equal(body.streams.length, 1);
@@ -65,10 +67,12 @@ try {
   assert.equal(play.headers.get('authorization'), 'Bearer tok-2');
   assert.ok(play.headers.get('referer').startsWith('https://moviebox.ph/spa/videoPlayPage/movies/mock-film-abc123'));
   assert.ok(play.href.includes('se=0&ep=0'));
-  res = await worker.fetch(new Request('https://pithos.test/stream/movie/not-an-id.json'));
+  res = await worker.fetch(new Request(`https://pithos.test/c/${directToken}/stream/movie/not-an-id.json`), testEnv);
   assert.deepEqual(await res.json(), {streams: []});
   res = await worker.fetch(new Request('https://pithos.test/healthz'));
   assert.equal(await res.text(), 'ok');
+  assert.equal((await worker.fetch(new Request('https://pithos.test/manifest.json'), testEnv)).status, 404, 'no shared env manifest');
+  assert.equal((await worker.fetch(new Request('https://pithos.test/stream/movie/tt99999999.json'), testEnv)).status, 404, 'no shared env stream');
 } finally {globalThis.fetch = realFetch;}
 
 // Proteus capability vector and encrypted stateless configuration.
@@ -139,6 +143,7 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
     assert.equal(streams[0].behaviorHints, undefined);
     const videoClaim = JSON.parse(Buffer.from(streams[0].url.split('/s/')[1].split('.')[0], 'base64url').toString());
     assert.equal(videoClaim.u, 'https://cdn.test/mock.mp4'); assert.deepEqual(videoClaim.m, ['GET', 'HEAD']); assert.equal(videoClaim.h.Referer, 'https://moviebox01.com/');
+    assert.match(videoClaim.h['User-Agent'], /^Mozilla\/5\.0 /);
     assert.ok(streams[0].url.includes('.'));
     assert.ok(relayed.some(one => one.claim.u.includes('/subject-api/search/v2') && one.headers.authorization === 'Bearer tok-1'));
     assert.ok(relayed.some(one => one.claim.u.includes('/subject/play') && one.headers.authorization === 'Bearer tok-2' && one.headers.referer.startsWith('https://moviebox.ph/spa/videoPlayPage/')));
@@ -154,13 +159,12 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
     assert.equal((await worker.fetch(new Request('https://pithos.test/c/not-a-token/manifest.json'), configEnv)).status, 404);
     assert.equal((await worker.fetch(new Request('https://pithos.test/c/not-a-token/stream/movie/tt99999999.json'), configEnv)).status, 404);
     assert.equal((await worker.fetch(new Request('https://pithos.test/configure', {method: 'POST', body: new URLSearchParams({videoMode: 'direct'})}), {})).status, 500);
-    // Environment fallback: plain manifest is configurable when CONFIG_KEY is set, and relay env applies without a token.
+    // The install page no longer has an Open manifest button or any plain-env wording.
+    assert.ok(!html.includes('Open manifest') && !html.includes('Plain <a href="/manifest.json">'));
+    // With no per-person token, deployment env relay values are ignored: there is no shared manifest or stream.
     const env = {CONFIG_KEY: 'key', RELAY_URL: 'https://proteus.test', RELAY_SECRET: 'relay-secret', PITHOS_VIDEO: 'direct'};
-    res = await worker.fetch(new Request('https://pithos.test/manifest.json'), env);
-    assert.equal((await res.json()).behaviorHints.configurable, true);
-    res = await worker.fetch(new Request('https://pithos.test/stream/movie/tt99999999.json'), env);
-    streams = (await res.json()).streams; assert.equal(streams[0].url, 'https://cdn.test/mock.mp4');
-    assert.deepEqual(streams[0].behaviorHints.proxyHeaders.request, {Referer: 'https://moviebox01.com/'});
+    assert.equal((await worker.fetch(new Request('https://pithos.test/manifest.json'), env)).status, 404);
+    assert.equal((await worker.fetch(new Request('https://pithos.test/stream/movie/tt99999999.json'), env)).status, 404);
   } finally {globalThis.fetch = realFetch;}
 }
 

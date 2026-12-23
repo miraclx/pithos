@@ -122,7 +122,7 @@ const configKey = async (env) => {
   return crypto.subtle.importKey('raw', digest, {name: 'AES-GCM'}, false, ['encrypt', 'decrypt']);
 };
 export async function sealConfig(env, config) {
-  const allowLocal = env?.PITHOS_ALLOW_LOCAL_RELAY === '1', clean = cleanConfig(config, {allowLocal});
+  const clean = cleanConfig(config);
   if (!clean) throw new Error('invalid configuration');
   const key = await configKey(env); if (!key) throw new Error('CONFIG_KEY is not set');
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -139,16 +139,8 @@ export async function openConfig(env, token) {
     const plain = await crypto.subtle.decrypt({name: 'AES-GCM', iv: bytes.subarray(0, 12)}, key, bytes.subarray(12));
     const got = JSON.parse(new TextDecoder().decode(plain));
     if (!got || got.v !== 1) return null;
-    return cleanConfig(got, {allowLocal: env?.PITHOS_ALLOW_LOCAL_RELAY === '1'});
+    return cleanConfig(got);
   } catch {return null;}
-}
-function envConfig(env = {}) {
-  const rawUrl = typeof env.RELAY_URL === 'string' ? env.RELAY_URL.trim() : '';
-  const rawSecret = typeof env.RELAY_SECRET === 'string' ? env.RELAY_SECRET : '';
-  if (!rawUrl && !rawSecret) return {videoMode: 'direct'};
-  const clean = cleanConfig({relayUrl: rawUrl, relaySecret: rawSecret, videoMode: env.PITHOS_VIDEO === 'direct' ? 'direct' : env.PITHOS_VIDEO === 'relay' ? 'relay' : undefined}, {allowLocal: env.PITHOS_ALLOW_LOCAL_RELAY === '1'});
-  if (!clean) {console.error('pithos env configuration is invalid'); return {videoMode: 'direct'};}
-  return clean;
 }
 const configContext = (config, cacheKey) => ({cacheKey, videoMode: config.videoMode, relay: config.relayUrl ? {url: config.relayUrl, secret: config.relaySecret} : null});
 /* Proteus capabilities: base64url(JSON claim) + '.' + base64url(HMAC-SHA256(secret, body)). Matches vectors/capability.json. */
@@ -398,7 +390,8 @@ async function streamsForConfig(ctx, playData, opts) {
   if (ctx.videoMode !== 'relay' || !ctx.relay) return base.map(({request, ...stream}) => ({...stream, behaviorHints: {proxyHeaders: {request}}}));
   const exp = Math.floor(Date.now() / 1000) + 7 * 86400;
   return Promise.all(base.map(async ({request, ...stream}) => {
-    const cap = await signCapability(ctx.relay.secret, {u: stream.url, m: ['GET', 'HEAD'], h: request, exp});
+    // The CDN rejects a request without a browser-like User-Agent. Sign one for the relay so the player's UA does not matter.
+    const cap = await signCapability(ctx.relay.secret, {u: stream.url, m: ['GET', 'HEAD'], h: {...request, 'User-Agent': WEB_UA}, exp});
     return {...stream, url: `${ctx.relay.url}/s/${cap}`};
   }));
 }
@@ -469,7 +462,7 @@ function renderConfigure(env, {values = {}, message = '', status = 200} = {}) {
   const relayUrl = typeof values.relayUrl === 'string' ? values.relayUrl : '';
   const mode = values.videoMode === 'direct' ? 'direct' : 'relay';
   const result = status === 200 ? '' : `<p class="warn" role="alert">${escapeHtml(message)}</p>`;
-  const noKey = !env?.CONFIG_KEY ? '<p class="warn">This deployment has no <code>CONFIG_KEY</code> secret, so it cannot make private install links yet. Set it with <code>wrangler secret put CONFIG_KEY</code>, or use the plain <code>/manifest.json</code> with deployment environment variables.</p>' : '';
+  const noKey = !env?.CONFIG_KEY ? '<p class="warn">This deployment has no <code>CONFIG_KEY</code> secret, so it cannot make private install links yet. Set it with <code>wrangler secret put CONFIG_KEY</code>.</p>' : '';
   const html = pageHtml('Pithos configuration', `
 <h1>Pithos</h1>
 <p class="muted">MovieBox streams for Stremio. Configure a relay for MovieBox lookups and video, then copy your private addon link.</p>
@@ -512,8 +505,8 @@ function renderInstalled(manifestUrl) {
 <h1>Pithos link ready</h1>
 <p>Keep this link private: its path holds your encrypted relay configuration.</p>
 <div class="card"><code id="install-url">${escapeHtml(manifestUrl)}</code>
-<div class="actions"><button class="primary" id="copy-link" type="button">Copy link</button><a class="button" href="${escapeHtml(stremio)}">Install in Stremio</a><a class="button" href="${escapeHtml(manifestUrl)}" target="_blank" rel="noreferrer">Open manifest</a></div></div>
-<p class="muted">To change the relay or video mode, make a new link. Plain <a href="/manifest.json">/manifest.json</a> stays available for deployment environment configuration.</p>
+<div class="actions"><button class="primary" id="copy-link" type="button">Copy link</button><a class="button" href="${escapeHtml(stremio)}">Install in Stremio</a></div></div>
+<p class="muted">To change the relay or video mode, make a new link.</p>
 <p><a href="/configure">Make another link</a></p>
 <script>
 document.getElementById('copy-link').addEventListener('click', async () => {
@@ -529,7 +522,7 @@ async function configureTest(request, env) {
   if (text.length > 12000) return json(413, {ok: false, error: 'That request is too large.'});
   let body; try {body = JSON.parse(text);} catch {return json(400, {ok: false, error: 'Send a JSON request.'});}
   const rawUrl = typeof body?.relayUrl === 'string' ? body.relayUrl.trim() : '';
-  const relayUrl = cleanRelayUrl(rawUrl, {allowLocal: env?.PITHOS_ALLOW_LOCAL_RELAY === '1'});
+  const relayUrl = cleanRelayUrl(rawUrl);
   if (!relayUrl) return json(400, {ok: false, error: 'Enter a valid https relay URL (no localhost or private address).'});
   try {
     const res = await fetch(`${relayUrl}/healthz`, {signal: AbortSignal.timeout(5000)});
@@ -544,7 +537,7 @@ async function configureInstall(request, env, origin) {
   if (text.length > 20000) return renderConfigure(env, {status: 413, message: 'That form is too large.'});
   const form = new URLSearchParams(text);
   const relayUrl = (form.get('relayUrl') ?? '').trim(), relaySecret = form.get('relaySecret') ?? '', videoMode = form.get('videoMode') === 'direct' ? 'direct' : 'relay';
-  const clean = cleanConfig({relayUrl, relaySecret, videoMode}, {allowLocal: env.PITHOS_ALLOW_LOCAL_RELAY === '1'});
+  const clean = cleanConfig({relayUrl, relaySecret, videoMode});
   if (!clean) return renderConfigure(env, {status: 400, message: 'Check the relay URL and shared secret. Relay video needs a relay; direct video can run without one.', values: {relayUrl, videoMode}});
   let token;
   try {token = await sealConfig(env, clean);} catch {return renderConfigure(env, {status: 500, message: 'Could not make the link. Check CONFIG_KEY and try again.', values: {relayUrl, videoMode}});}
@@ -567,7 +560,7 @@ async function handleRequest(request, env = {}) {
   }
   if (method !== 'GET' && method !== 'HEAD') return json(405, {error: 'Method not allowed'});
 
-  if (path === '' || path === '/') return json(200, {name: MANIFEST.name, manifest: '/manifest.json', ...(env.CONFIG_KEY ? {configure: '/configure'} : {}), stream: '/stream/{type}/{id}.json', health: '/healthz'});
+  if (path === '' || path === '/') return json(200, {name: MANIFEST.name, ...(env.CONFIG_KEY ? {configure: '/configure'} : {}), health: '/healthz'});
   if (path === '/healthz') return new Response('ok', {status: 200, headers: {'content-type': 'text/plain', ...cors}});
 
   const configured = /^\/c\/([A-Za-z0-9_-]+)(\/.*)?$/.exec(path);
@@ -587,16 +580,6 @@ async function handleRequest(request, env = {}) {
     }
   }
 
-  if (path === '/manifest.json') return json(200, manifestFor(!!env.CONFIG_KEY), {'cache-control': 'public, max-age=300'});
-  const match = /^\/stream\/(movie|series)\/(.+)\.json$/.exec(path);
-  if (!match) return json(404, {error: 'Not found'});
-  const [, type, rawId] = match;
-  try {
-    const cfg = envConfig(env), streams = await streamsFor(configContext(cfg, `env:${cfg.relayUrl ?? 'direct'}:${cfg.videoMode}`), type, rawId);
-    return json(200, {streams}, {'cache-control': 'no-store'});
-  } catch (error) {
-    console.error('pithos stream failed', error instanceof Error ? error.message : String(error));
-    return json(200, {streams: []});
-  }
+  return json(404, {error: 'Not found'});
 }
 export default {fetch: handleRequest};
