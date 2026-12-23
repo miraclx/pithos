@@ -366,7 +366,9 @@ function candidateStreams(playData, {isSeries = false, season = 0, episode = 0} 
     else if (signKey && signValue) request[signKey] = String(signValue);
     const bits = [quality, format, codec, size].filter(Boolean);
     const title = bits.length ? bits.join(' · ') : (isSeries ? `S${season}E${episode}` : 'Film');
-    streams.push({name: 'Pithos', title, description: `MovieBox · ${title}`, url, request});
+    // AIOStreams drops the description line when it also parses it as the filename, losing the size text; give it the exact byte count.
+    const rawSize = Number(String(entry.size ?? '').trim()), videoSize = Number.isFinite(rawSize) && rawSize > 0 ? rawSize : undefined;
+    streams.push({name: 'Pithos', title, description: `MovieBox · ${title}`, url, request, ...(videoSize ? {videoSize} : {})});
   };
   for (const item of Array.isArray(playData?.streams) ? playData.streams : []) add(item, 'MP4');
   for (const item of Array.isArray(playData?.hls) ? playData.hls : []) add(item, 'HLS');
@@ -383,16 +385,16 @@ function candidateStreams(playData, {isSeries = false, season = 0, episode = 0} 
   return out;
 }
 export function streamsFromPlay(playData, opts = {}) {
-  return candidateStreams(playData, opts).map(({request, ...stream}) => ({...stream, behaviorHints: {proxyHeaders: {request}}}));
+  return candidateStreams(playData, opts).map(({request, videoSize, ...stream}) => ({...stream, behaviorHints: {proxyHeaders: {request}, ...(videoSize ? {videoSize} : {})}}));
 }
 async function streamsForConfig(ctx, playData, opts) {
   const base = candidateStreams(playData, opts);
-  if (ctx.videoMode !== 'relay' || !ctx.relay) return base.map(({request, ...stream}) => ({...stream, behaviorHints: {proxyHeaders: {request}}}));
+  if (ctx.videoMode !== 'relay' || !ctx.relay) return base.map(({request, videoSize, ...stream}) => ({...stream, behaviorHints: {proxyHeaders: {request}, ...(videoSize ? {videoSize} : {})}}));
   const exp = Math.floor(Date.now() / 1000) + 7 * 86400;
-  return Promise.all(base.map(async ({request, ...stream}) => {
+  return Promise.all(base.map(async ({request, videoSize, ...stream}) => {
     // The CDN rejects a request without a browser-like User-Agent. Sign one for the relay so the player's UA does not matter.
     const cap = await signCapability(ctx.relay.secret, {u: stream.url, m: ['GET', 'HEAD'], h: {...request, 'User-Agent': WEB_UA}, exp});
-    return {...stream, url: `${ctx.relay.url}/s/${cap}`};
+    return {...stream, url: `${ctx.relay.url}/s/${cap}`, ...(videoSize ? {behaviorHints: {videoSize}} : {})};
   }));
 }
 

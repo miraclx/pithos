@@ -29,6 +29,7 @@ assert.equal(streams.length, 2);
 assert.equal(streams[0].title, '1080p · MP4 · H264 · 2.22 GB');
 assert.equal(streams[0].url, 'https://cdn.test/a.mp4');
 assert.deepEqual(streams[0].behaviorHints.proxyHeaders.request, {Referer: 'https://moviebox01.com/'});
+assert.equal(streams[0].behaviorHints.videoSize, 2384185439);
 assert.deepEqual(streams[1].behaviorHints.proxyHeaders.request, {Referer: 'https://moviebox01.com/', Cookie: 'x=1'});
 
 // Mock MovieBox end to end: manifest, stream call, headers, and required Referer.
@@ -140,7 +141,7 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
     res = await worker.fetch(new Request(`https://pithos.test/c/${configuredToken}/stream/movie/tt99999999.json`), configEnv);
     assert.equal(res.status, 200); let streams = (await res.json()).streams; assert.equal(streams.length, 1);
     assert.ok(streams[0].url.startsWith('https://proteus.test/s/'), 'video relayed when videoMode is relay');
-    assert.equal(streams[0].behaviorHints, undefined);
+    assert.deepEqual(streams[0].behaviorHints, {videoSize: 1000000000});
     const videoClaim = JSON.parse(Buffer.from(streams[0].url.split('/s/')[1].split('.')[0], 'base64url').toString());
     assert.equal(videoClaim.u, 'https://cdn.test/mock.mp4'); assert.deepEqual(videoClaim.m, ['GET', 'HEAD']); assert.equal(videoClaim.h.Referer, 'https://moviebox01.com/');
     assert.match(videoClaim.h['User-Agent'], /^Mozilla\/5\.0 /);
