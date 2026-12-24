@@ -29,10 +29,16 @@ MovieBox rejects Cloudflare Worker egress for direct API calls (`440 ServiceNotA
 - **Cloudflare Worker + Proteus relay**: deploy the Worker, set `CONFIG_KEY` with `wrangler secret put CONFIG_KEY`, open `/configure`, and point it at a running Proteus node.
 - **Standalone Node host** with ordinary internet egress (home machine or non-Cloudflare host): `CONFIG_KEY=... node server.js`. Listens on `PORT` (default 8788). Direct mode works with no Proteus.
 
-Proteus must be built from this project's sibling repo with the `x-user` response header forwarded; MovieBox uses that header for API tokens.
+Proteus is a separate project: https://github.com/miraclx/proteus. Install it with
+`cargo install --git https://github.com/miraclx/proteus`. The current version forwards the `x-user` response
+header that MovieBox uses for API tokens.
 
 ## Run and test
 
     npm test
     CONFIG_KEY=... node server.js     # standalone; make a link at /configure
     npx wrangler deploy               # Worker; use /configure
+
+## License
+
+MIT or Apache-2.0, at your option, unless a file says otherwise.
