@@ -408,6 +408,11 @@ async function streamsFor(ctx, type, rawId, timings = []) {
   if (cached && Date.now() - cached.at < CACHE_MS) {timings.push('cache;dur=0;desc=hit'); return cached.streams;}
   timings.push('cache;dur=0;desc=miss');
   const timed = async (name, work) => {const started = performance.now(); try {return await work();} finally {timings.push(`${name};dur=${Math.round(performance.now() - started)}`);}};
+  const remember = (streams) => {
+    if (streamCache.size >= CACHE_MOST) streamCache.delete(streamCache.keys().next().value);
+    streamCache.set(cacheKey, {at: Date.now(), streams});
+    return streams;
+  };
 
   let season = 0, episode = 0;
   if (isSeries) {
@@ -420,6 +425,8 @@ async function streamsFor(ctx, type, rawId, timings = []) {
     timed('token', () => mobileToken(ctx).catch(() => null)),
   ]);
   if (!meta || !token) return [];
+  // The player domain is the same for every title and only needs the token: fetch it beside the search instead of after it.
+  const domainTask = timed('domain', () => playerDomain(ctx, token).catch(() => SITE_ORIGIN));
   const query = stripTitle(meta.name).slice(0, 80) || meta.name;
   let candidates = await timed('search', () => searchMovieBox(ctx, query).catch(() => []));
   let picked = pickCandidate(candidates, meta.name, meta.year, !isSeries);
@@ -427,23 +434,21 @@ async function streamsFor(ctx, type, rawId, timings = []) {
     const short = query.replace(/\b(?:2|3|4|5)\b/g, '').trim();
     if (short && short !== query) {candidates = await timed('search2', () => searchMovieBox(ctx, short).catch(() => [])); picked = pickCandidate(candidates, meta.name, meta.year, !isSeries);}
   }
-  if (!picked) return [];
+  if (!picked) return remember([]);
   const detailPath = detailPathOf(picked);
-  if (!detailPath) return [];
+  if (!detailPath) return remember([]);
   const [domain, detail] = await Promise.all([
-    timed('domain', () => playerDomain(ctx, token).catch(() => SITE_ORIGIN)),
+    domainTask,
     timed('detail', () => webGet(ctx, `/detail?detailPath=${encodeURIComponent(detailPath)}`, {token}).catch(() => null)),
   ]);
   const detailToken = detail?.token || token, subject = detail?.json?.data?.subject || {};
   const subjectId = String(subject.subjectId || picked.subjectId || '');
-  if (!subjectId) return [];
+  if (!subjectId) return remember([]);
   const referer = `${domain}/spa/videoPlayPage/movies/${detailPath}?id=${subjectId}&type=/movie/detail&detailSe=${isSeries ? season : 0}&detailEp=${isSeries ? episode : 0}&lang=en`;
   const qs = `subjectId=${encodeURIComponent(subjectId)}&se=${season}&ep=${episode}&detailPath=${encodeURIComponent(detailPath)}&host=${SITE_HOST}`;
   const play = await timed('play', () => webGet(ctx, `/subject/play?${qs}`, {token: detailToken, referer}).catch(() => null));
   const streams = await timed('sign', () => streamsForConfig(ctx, play?.json?.data, {isSeries, season, episode}));
-  if (streamCache.size >= CACHE_MOST) streamCache.delete(streamCache.keys().next().value);
-  streamCache.set(cacheKey, {at: Date.now(), streams});
-  return streams;
+  return remember(streams);
 }
 
 const cors = {'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET, OPTIONS'};

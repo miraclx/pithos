@@ -78,6 +78,30 @@ try {
   assert.equal((await worker.fetch(new Request('https://pithos.test/stream/movie/tt99999999.json'), testEnv)).status, 404, 'no shared env stream');
 } finally {globalThis.fetch = realFetch;}
 
+// A dead title with no matching search result is remembered too, so the next lookup answers from cache instead of searching again.
+{
+  let searches = 0;
+  globalThis.fetch = async (url) => {
+    const href = String(url);
+    const json = (data, extra = {}) => new Response(JSON.stringify(data), {status: 200, headers: {'content-type': 'application/json', ...extra}});
+    if (href.includes('/meta/movie/tt77777777.json')) return json({meta: {name: 'Missing Film', releaseInfo: '2026'}});
+    if (href.includes('apig.inmoviebox.com')) return json({}, {'x-user': JSON.stringify({token: 'tok-empty'})});
+    if (href.includes('/subject-api/search/v2')) {searches++; return json({data: {results: []}});}
+    if (href.includes('/media-player/get-domain')) return json({data: 'https://moviebox.ph'});
+    throw new Error('unexpected fetch ' + href);
+  };
+  const env = {CONFIG_KEY: 'empty-key'}, tok = await sealConfig(env, {videoMode: 'direct'});
+  try {
+    let res = await worker.fetch(new Request(`https://pithos.test/c/${tok}/stream/movie/tt77777777.json`), env);
+    assert.deepEqual(await res.json(), {streams: []});
+    assert.match(res.headers.get('server-timing') ?? '', /cache;dur=0;desc=miss/);
+    res = await worker.fetch(new Request(`https://pithos.test/c/${tok}/stream/movie/tt77777777.json`), env);
+    assert.deepEqual(await res.json(), {streams: []});
+    assert.match(res.headers.get('server-timing') ?? '', /cache;dur=0;desc=hit/);
+    assert.equal(searches, 1);
+  } finally {globalThis.fetch = realFetch;}
+}
+
 // Proteus capability vector and encrypted stateless configuration.
 assert.equal(await signCapability('proteus-example-secret', {u: 'https://example.com/clip.mp4', m: 'GET', exp: 4102444800}),
   'eyJ1IjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9jbGlwLm1wNCIsIm0iOiJHRVQiLCJleHAiOjQxMDI0NDQ4MDB9.ZYM0OcTJh9uMD33qB_HqlHD3q0_QYNHjcsp8-Dn4Rl8');
