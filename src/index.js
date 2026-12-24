@@ -1,17 +1,17 @@
-/* Pithos: a small Stremio addon for MovieBox streams.
-   It returns direct MovieBox CDN links. The CDN wants a Referer, so each stream carries behaviorHints.proxyHeaders.request;
-   apps that honour RequiredHttpHeaders (AIOStreams app, Odin) play directly from the user's own IP. No proxying here. */
+/* Pithos: a Stremio stream addon for MovieBox.
+   Each install link carries its own encrypted Proteus details. Lookups go through that Proteus (MovieBox turns away
+   Cloudflare), and video either plays through it (relay) or straight from the MovieBox CDN with a Referer hint (direct). */
 
 const MANIFEST = {
   id: 'org.aiohub.pithos',
-  version: '1.0.0',
+  version: '1.1.0',
   name: 'Pithos',
   description: 'MovieBox streams for Stremio.',
   resources: ['stream'],
   types: ['movie', 'series'],
   idPrefixes: ['tt'],
   catalogs: [],
-  behaviorHints: {configurable: false, configurationRequired: false},
+  behaviorHints: {configurable: true, configurationRequired: false},
 };
 
 const MOBILE_HOSTS = ['https://api3.aoneroom.com', 'https://api4.aoneroom.com', 'https://api5.aoneroom.com', 'https://api6.aoneroom.com'];
@@ -26,7 +26,18 @@ const MOBILE_UA = 'com.community.mbox.in/50020130 (Linux; U; Android 14; en_US; 
 const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
 const PACKAGE = {package_name: 'com.community.mbox.in', version_name: '4.0.03.0920.03', version_code: 50020130};
 const WAIT = 7000;
+// The whole stream request, error stream included, answers inside 15 s, a common addon timeout in Stremio
+// clients and aggregators: 12 s of lookups, then up to 2 s to ask Proteus what went wrong.
+const BUDGET = 12000, PROBE = 2000, LEAST = 300;
 const CACHE_MS = 5 * 60 * 1000, CACHE_MOST = 200;
+/* Map.set with a size bound: every cache is keyed per install link, and anyone can make links. */
+const keep = (map, key, value) => {
+  if (!map.has(key) && map.size >= CACHE_MOST) map.delete(map.keys().next().value);
+  map.set(key, value);
+  return value;
+};
+/* MovieBox turns away lookups from Cloudflare's network, so a link made on a Worker needs a Proteus. */
+const hostNeedsRelay = () => globalThis.navigator?.userAgent === 'Cloudflare-Workers';
 
 /* ---------- MD5 and HMAC-MD5 (Workers has no HMAC-MD5 in Web Crypto) ---------- */
 const SHIFT = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
@@ -99,7 +110,7 @@ export function cleanRelayUrl(value, {allowLocal = false} = {}) {
 }
 /* Config: {videoMode, relayUrl?, relaySecret?}. Relay is needed for lookup on hosts MovieBox blocks (Cloudflare Workers) and for
    video relay; standalone Node needs neither and uses direct mode. */
-export function cleanConfig(value, {allowLocal = false} = {}) {
+export function cleanConfig(value, {allowLocal = false, requireRelay = false} = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const rawUrl = typeof value.relayUrl === 'string' ? value.relayUrl.trim() : '';
   const rawSecret = typeof value.relaySecret === 'string' ? value.relaySecret : '';
@@ -112,7 +123,7 @@ export function cleanConfig(value, {allowLocal = false} = {}) {
   }
   const videoMode = value.videoMode === undefined ? (relayUrl ? 'relay' : 'direct') : value.videoMode;
   if (videoMode !== 'direct' && videoMode !== 'relay') return null;
-  if (videoMode === 'relay' && !relayUrl) return null;
+  if ((videoMode === 'relay' || requireRelay) && !relayUrl) return null;
   return {videoMode, ...(relayUrl ? {relayUrl, relaySecret} : {})};
 }
 const configKey = async (env) => {
@@ -142,7 +153,14 @@ export async function openConfig(env, token) {
     return cleanConfig(got);
   } catch {return null;}
 }
-const configContext = (config, cacheKey) => ({cacheKey, videoMode: config.videoMode, relay: config.relayUrl ? {url: config.relayUrl, secret: config.relaySecret} : null});
+const configContext = (config, cacheKey, setupUrl) => ({
+  cacheKey, setupUrl, videoMode: config.videoMode, deadline: Date.now() + BUDGET,
+  relay: config.relayUrl ? {url: config.relayUrl, secret: config.relaySecret} : null,
+  trouble: '', late: false, // what went wrong on the way, for the error stream
+});
+/* Milliseconds this call may take: its own timeout, cut to what is left of the request's budget. */
+const timeLeft = (ctx, want) => Math.min(want, (ctx.deadline ?? Infinity) - Date.now());
+const sha256B64url = async (text) => bytesToB64url(new Uint8Array(await crypto.subtle.digest('SHA-256', enc(text))));
 /* Proteus capabilities: base64url(JSON claim) + '.' + base64url(HMAC-SHA256(secret, body)). Matches vectors/capability.json. */
 export async function signCapability(secret, claim) {
   const body = bytesToB64url(enc(JSON.stringify(claim)));
@@ -150,13 +168,26 @@ export async function signCapability(secret, claim) {
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc(body)));
   return `${body}.${bytesToB64url(sig)}`;
 }
-async function relayFetch(ctx, url, init = {}) {
-  if (!ctx.relay) return fetch(url, init);
-  const method = (init.method || 'GET').toUpperCase(), headers = {};
-  if (init.headers) for (const [name, value] of new Headers(init.headers)) headers[name] = value;
+/* Fetch a MovieBox URL, through the person's Proteus when they have one. Each signed link allows this exact URL, method,
+   headers and (for a body) its SHA-256, for five minutes. Notes a refused secret or an expired claim on ctx. */
+async function relayFetch(ctx, url, {method = 'GET', headers: given, body, timeout = WAIT} = {}) {
+  const ms = timeLeft(ctx, timeout);
+  if (ms < LEAST) {ctx.late = true; throw new Error('out of time');}
+  const signal = AbortSignal.timeout(ms);
+  method = method.toUpperCase();
+  if (!ctx.relay) return fetch(url, {method, headers: given, body, signal});
+  const headers = {};
+  if (given) for (const [name, value] of new Headers(given)) headers[name] = value;
   const claim = {u: url, m: method, h: headers, exp: Math.floor(Date.now() / 1000) + 300};
+  if (body !== undefined && body !== null) claim.b = await sha256B64url(body);
   const cap = await signCapability(ctx.relay.secret, claim);
-  return fetch(`${ctx.relay.url}/s/${cap}`, {method, body: init.body, signal: init.signal});
+  const res = await fetch(`${ctx.relay.url}/s/${cap}`, {method, body, signal});
+  if (res.status === 403) {
+    const said = (await res.clone().text().catch(() => '')).trim();
+    if (said === 'bad signature') ctx.trouble = 'secret';
+    else if (said === 'expired') ctx.trouble = 'clock';
+  }
+  return res;
 }
 export function hmacMd5B64(key, message) {
   const k = key.length > 64 ? md5Bytes(key) : key, data = enc(message);
@@ -196,7 +227,7 @@ async function mobileRequest(ctx, host, path, {method = 'GET', params = null, bo
     'x-client-status': '0',
   };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await relayFetch(ctx, url, {method, headers, body: bodyText ?? undefined, signal: AbortSignal.timeout(timeout)});
+  const res = await relayFetch(ctx, url, {method, headers, body: bodyText ?? undefined, timeout});
   let json = null;
   try {json = await res.json();} catch {json = null;}
   let nextToken = null;
@@ -213,8 +244,9 @@ async function mobileToken(ctx, force = false) {
   const cached = tokenCache.get(ctx.cacheKey);
   if (!force && cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.token;
   for (const [host, path, params] of TOKEN_WAYS) {
+    if (timeLeft(ctx, WAIT) < LEAST) {ctx.late = true; break;}
     const got = await mobileRequest(ctx, host, path, {params}).catch(() => null);
-    if (got?.token) {tokenCache.set(ctx.cacheKey, {token: got.token, at: Date.now()}); return got.token;}
+    if (got?.token) return keep(tokenCache, ctx.cacheKey, {token: got.token, at: Date.now()}).token;
   }
   return cached?.token ?? null;
 }
@@ -225,6 +257,7 @@ async function mobileApi(ctx, path, options = {}) {
     const hosts = options.hosts ?? MOBILE_HOSTS;
     for (let h = 0; h < hosts.length; h++) {
       const host = hosts[(h + (options.ring ?? 0)) % hosts.length];
+      if (timeLeft(ctx, WAIT) < LEAST) {ctx.late = true; return null;}
       try {
         const got = await mobileRequest(ctx, host, path, {...options, token});
         if (got.status === 407 || got.status === 441 || got.status === 401) {
@@ -241,7 +274,7 @@ async function mobileApi(ctx, path, options = {}) {
 
 export async function searchMovieBox(ctx, keyword) {
   const data = await mobileApi(ctx, '/wefeed-mobile-bff/subject-api/search/v2', {method: 'POST', body: {page: 1, perPage: 20, keyword, restrictKid: 1}});
-  if (!data) return [];
+  if (!data) return null; // every host failed: no answer, unlike an empty result
   const groups = data.results ?? data.items ?? [];
   if (!Array.isArray(groups)) return [];
   const out = [];
@@ -264,7 +297,7 @@ function webHeaders(token, referer) {
 }
 
 async function webGet(ctx, path, {token = null, referer = null, timeout = WAIT} = {}) {
-  const res = await relayFetch(ctx, `${H5_BASE}${path}`, {headers: webHeaders(token, referer), signal: AbortSignal.timeout(timeout)});
+  const res = await relayFetch(ctx, `${H5_BASE}${path}`, {headers: webHeaders(token, referer), timeout});
   let json = null;
   try {json = await res.json();} catch {json = null;}
   let nextToken = token;
@@ -278,15 +311,15 @@ async function playerDomain(ctx, token) {
   try {
     const got = await webGet(ctx, '/media-player/get-domain', {token, timeout: 5000});
     const data = got.json?.data, domain = typeof data === 'string' && /^https?:\/\//.test(data) ? data.replace(/\/+$/, '') : null;
-    if (domain) {playerDomainCache.set(ctx.cacheKey, {domain, at: Date.now()}); return domain;}
+    if (domain) return keep(playerDomainCache, ctx.cacheKey, {domain, at: Date.now()}).domain;
   } catch { /* fall through */ }
   return SITE_ORIGIN;
 }
 
-async function cinemeta(type, id) {
+async function cinemeta(ctx, type, id) {
   const base = String(id).split(':')[0];
   const kind = type === 'series' ? 'series' : 'movie';
-  const res = await fetch(`https://v3-cinemeta.strem.io/meta/${kind}/${encodeURIComponent(base)}.json`, {redirect: 'follow', headers: {'User-Agent': 'Pithos/1.0'}, signal: AbortSignal.timeout(WAIT)});
+  const res = await fetch(`https://v3-cinemeta.strem.io/meta/${kind}/${encodeURIComponent(base)}.json`, {redirect: 'follow', headers: {'User-Agent': 'Pithos/1.1'}, signal: AbortSignal.timeout(Math.max(LEAST, timeLeft(ctx, WAIT)))});
   if (!res.ok) return null;
   const json = await res.json().catch(() => null), meta = json?.meta;
   if (!meta?.name) return null;
@@ -384,13 +417,15 @@ function candidateStreams(playData, {isSeries = false, season = 0, episode = 0} 
   out.sort((a, b) => rank(b) - rank(a));
   return out;
 }
+// Stremio applies proxyHeaders only to a stream marked notWebReady, which sends it through its streaming server.
+const directStream = ({request, videoSize, ...stream}) => ({...stream, behaviorHints: {notWebReady: true, proxyHeaders: {request}, ...(videoSize ? {videoSize} : {})}});
 export function streamsFromPlay(playData, opts = {}) {
-  return candidateStreams(playData, opts).map(({request, videoSize, ...stream}) => ({...stream, behaviorHints: {proxyHeaders: {request}, ...(videoSize ? {videoSize} : {})}}));
+  return candidateStreams(playData, opts).map(directStream);
 }
 async function streamsForConfig(ctx, playData, opts) {
   const base = candidateStreams(playData, opts);
-  if (ctx.videoMode !== 'relay' || !ctx.relay) return base.map(({request, videoSize, ...stream}) => ({...stream, behaviorHints: {proxyHeaders: {request}, ...(videoSize ? {videoSize} : {})}}));
-  // A day: past any watch session and the hub’s six-hour failover copy, while a link that leaks stops working the next day.
+  if (ctx.videoMode !== 'relay' || !ctx.relay) return base.map(directStream);
+  // A day: past any watch session and a hub's six-hour failover copy, while a link that leaks stops working the next day.
   const exp = Math.floor(Date.now() / 1000) + 86400;
   return Promise.all(base.map(async ({request, videoSize, ...stream}) => {
     // The CDN rejects a request without a browser-like User-Agent. Sign one for the relay so the player's UA does not matter.
@@ -400,6 +435,28 @@ async function streamsForConfig(ctx, playData, opts) {
 }
 
 /* ---------- the addon flow ---------- */
+// One stream that says what went wrong and what to do. Selecting it opens this link's setup page, where Check Proteus lives.
+const TROUBLE = {
+  unreachable: 'Pithos can’t reach your Proteus. Start proteus on your home computer, then open this title again.',
+  secret: 'Your Proteus turned Pithos’s secret away. Select this, paste the secret Proteus printed and make a new link.',
+  clock: 'Your Proteus saw Pithos’s request as expired. Set the clock right on your home computer.',
+  moviebox: 'MovieBox isn’t answering right now. Try this title again in a few minutes.',
+  slow: 'MovieBox took too long to answer. Open this title again to retry.',
+};
+/* Why a lookup failed: what Proteus said on the way, else whether Proteus is up at all, else MovieBox. */
+async function troubleOf(ctx) {
+  if (ctx.trouble) return ctx.trouble;
+  if (ctx.relay) {
+    const up = await fetch(`${ctx.relay.url}/healthz`, {signal: AbortSignal.timeout(PROBE)})
+      .then(async res => res.ok && (await res.text()).trim() === 'ok').catch(() => false);
+    if (!up) return 'unreachable';
+  }
+  return ctx.late ? 'slow' : 'moviebox';
+}
+async function troubleStreams(ctx) {
+  const said = TROUBLE[await troubleOf(ctx)];
+  return [{name: 'Pithos', title: said, description: said, externalUrl: ctx.setupUrl}];
+}
 async function streamsFor(ctx, type, rawId, timings = []) {
   const isSeries = type === 'series';
   const id = decodeURIComponent(rawId);
@@ -409,11 +466,8 @@ async function streamsFor(ctx, type, rawId, timings = []) {
   if (cached && Date.now() - cached.at < CACHE_MS) {timings.push('cache;dur=0;desc=hit'); return cached.streams;}
   timings.push('cache;dur=0;desc=miss');
   const timed = async (name, work) => {const started = performance.now(); try {return await work();} finally {timings.push(`${name};dur=${Math.round(performance.now() - started)}`);}};
-  const remember = (streams) => {
-    if (streamCache.size >= CACHE_MOST) streamCache.delete(streamCache.keys().next().value);
-    streamCache.set(cacheKey, {at: Date.now(), streams});
-    return streams;
-  };
+  // Remember only what MovieBox answered. A failed call (relay down, timeout) answers with an uncached error stream instead.
+  const remember = (streams) => keep(streamCache, cacheKey, {at: Date.now(), streams}).streams;
 
   let season = 0, episode = 0;
   if (isSeries) {
@@ -422,18 +476,24 @@ async function streamsFor(ctx, type, rawId, timings = []) {
     episode = Math.max(0, Number(parts[2]) || 1);
   }
   const [meta, token] = await Promise.all([
-    timed('cinemeta', () => cinemeta(type, id).catch(() => null)),
+    timed('cinemeta', () => cinemeta(ctx, type, id).catch(() => null)),
     timed('token', () => mobileToken(ctx).catch(() => null)),
   ]);
-  if (!meta || !token) return [];
+  if (!token) return troubleStreams(ctx);
+  if (!meta) return [];
   // The player domain is the same for every title and only needs the token: fetch it beside the search instead of after it.
   const domainTask = timed('domain', () => playerDomain(ctx, token).catch(() => SITE_ORIGIN));
   const query = stripTitle(meta.name).slice(0, 80) || meta.name;
-  let candidates = await timed('search', () => searchMovieBox(ctx, query).catch(() => []));
+  let candidates = await timed('search', () => searchMovieBox(ctx, query).catch(() => null));
+  if (!candidates) return troubleStreams(ctx);
   let picked = pickCandidate(candidates, meta.name, meta.year, !isSeries);
   if (!picked) {
     const short = query.replace(/\b(?:2|3|4|5)\b/g, '').trim();
-    if (short && short !== query) {candidates = await timed('search2', () => searchMovieBox(ctx, short).catch(() => [])); picked = pickCandidate(candidates, meta.name, meta.year, !isSeries);}
+    if (short && short !== query) {
+      candidates = await timed('search2', () => searchMovieBox(ctx, short).catch(() => null));
+      if (!candidates) return troubleStreams(ctx);
+      picked = pickCandidate(candidates, meta.name, meta.year, !isSeries);
+    }
   }
   if (!picked) return remember([]);
   const detailPath = detailPathOf(picked);
@@ -448,13 +508,14 @@ async function streamsFor(ctx, type, rawId, timings = []) {
   const referer = `${domain}/spa/videoPlayPage/movies/${detailPath}?id=${subjectId}&type=/movie/detail&detailSe=${isSeries ? season : 0}&detailEp=${isSeries ? episode : 0}&lang=en`;
   const qs = `subjectId=${encodeURIComponent(subjectId)}&se=${season}&ep=${episode}&detailPath=${encodeURIComponent(detailPath)}&host=${SITE_HOST}`;
   const play = await timed('play', () => webGet(ctx, `/subject/play?${qs}`, {token: detailToken, referer}).catch(() => null));
+  if (play?.status !== 200 || !play.json) return troubleStreams(ctx);
   const streams = await timed('sign', () => streamsForConfig(ctx, play?.json?.data, {isSeries, season, episode}));
   return remember(streams);
 }
 
 const cors = {'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET, OPTIONS'};
 const json = (status, body, more = {}) => new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json; charset=utf-8', ...cors, ...more}});
-const manifestFor = (configurable) => ({...MANIFEST, behaviorHints: {...MANIFEST.behaviorHints, configurable: !!configurable}});
+const manifestFor = (setupOnly) => setupOnly ? {...MANIFEST, behaviorHints: {configurable: true, configurationRequired: true}} : MANIFEST;
 const escapeHtml = (value) => String(value).replace(/[&<>"']/g, ch => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[ch]));
 const pageHtml = (title, body) => `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title>
@@ -468,45 +529,50 @@ label {display: block; font-weight: 600; font-size: 14px; margin: 12px 0 5px} in
 fieldset {border: 0; padding: 0; margin: 16px 0 0} legend {font-weight: 600; font-size: 14px; margin-bottom: 8px} .choice {display: flex; gap: 9px; align-items: flex-start; font-weight: 400; margin: 8px 0; padding: 0} .choice input {margin-top: 4px} .choice span {font-size: 14px} .choice small {display: block; color: var(--muted)}
 .actions {display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 18px} button, .button {display: inline-flex; align-items: center; justify-content: center; padding: 10px 15px; border-radius: 9px; border: 1px solid var(--line); background: var(--btn); color: var(--text); font: inherit; font-size: 14px; font-weight: 600; text-decoration: none; cursor: pointer}
 button.primary, .button.primary {background: var(--accent); border-color: var(--accent); color: #fff} button:disabled {opacity: .55; cursor: default} code, .code {display: block; overflow-wrap: anywhere; padding: 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--field); font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace}
-.status {min-height: 22px; margin-top: 10px; font-size: 14px; color: var(--muted)} .status.ok {color: var(--ok)} .status.bad {color: var(--bad)} .warn {color: var(--bad); font-size: 14px} a {color: var(--accent)}
+p code {display: inline; padding: 1px 5px; border-radius: 5px} .status {min-height: 22px; margin-top: 10px; font-size: 14px; color: var(--muted)} .status.ok {color: var(--ok)} .status.bad {color: var(--bad)} .warn {color: var(--bad); font-size: 14px} a {color: var(--accent)}
 </style></head><body><main>${body}</main></body></html>`;
 
-function renderConfigure(env, {values = {}, message = '', status = 200} = {}) {
+function renderConfigure(env, {values = {}, message = '', status = 200, keepToken = ''} = {}) {
   const relayUrl = typeof values.relayUrl === 'string' ? values.relayUrl : '';
   const mode = values.videoMode === 'direct' ? 'direct' : 'relay';
-  const result = status === 200 ? '' : `<p class="warn" role="alert">${escapeHtml(message)}</p>`;
-  const noKey = !env?.CONFIG_KEY ? '<p class="warn">This deployment has no <code>CONFIG_KEY</code> secret, so it cannot make private install links yet. Set it with <code>wrangler secret put CONFIG_KEY</code>.</p>' : '';
-  const html = pageHtml('Pithos configuration', `
+  const result = message ? `<p class="warn" role="alert">${escapeHtml(message)}</p>` : '';
+  const noKey = !env?.CONFIG_KEY ? '<p class="warn">This Pithos has no <code>CONFIG_KEY</code> yet, so it cannot make install links. Its owner sets one with <code>npx wrangler secret put CONFIG_KEY</code>.</p>' : '';
+  const optional = hostNeedsRelay() ? '' : '<p class="muted">This Pithos runs outside Cloudflare, so it can reach MovieBox itself: leave both blank and pick <b>Straight from MovieBox</b>.</p>';
+  const keepField = keepToken ? `<input type="hidden" name="keep" value="${escapeHtml(keepToken)}">` : '';
+  const html = pageHtml('Pithos', `
 <h1>Pithos</h1>
-<p class="muted">MovieBox streams for Stremio. Configure a relay for MovieBox lookups and video, then copy your private addon link.</p>
+<p>Watch MovieBox films and series in Stremio.</p>
+<p class="muted">Pithos finds each title on MovieBox through Proteus, a small relay you run at home, so MovieBox sees your own connection.</p>
 ${result}${noKey}
 <form class="card" method="post" action="/configure" id="configure-form">
-  <h2>Proteus relay</h2>
-  <p class="muted">Required for lookup on Cloudflare Workers. Leave blank for a standalone Node host that can reach MovieBox directly.</p>
-  <label for="relay-url">Relay URL</label>
-  <input id="relay-url" name="relayUrl" type="url" inputmode="url" autocomplete="off" placeholder="https://your-proteus-host" value="${escapeHtml(relayUrl)}">
-  <label for="relay-secret">Shared secret</label>
-  <input id="relay-secret" name="relaySecret" type="password" autocomplete="off" placeholder="RELAY_SECRET on your Proteus node">
-  <button type="button" id="test-relay" style="margin-top:12px">Test connection</button>
+  <h2>Your Proteus</h2>
+  <p class="muted">Run <code>proteus</code> on a computer at home. It prints a URL and a secret: paste both here. <a href="https://github.com/miraclx/proteus">Get Proteus</a></p>
+  ${optional}${keepField}
+  <label for="relay-url">Proteus URL</label>
+  <input id="relay-url" name="relayUrl" type="url" inputmode="url" autocomplete="off" placeholder="https://proteus.abc123.opentunnel.xyz" value="${escapeHtml(relayUrl)}">
+  <label for="relay-secret">Proteus secret</label>
+  <input id="relay-secret" name="relaySecret" type="password" autocomplete="off" placeholder="${keepToken ? 'Leave blank to keep the secret from your current link' : 'The secret Proteus printed'}">
+  <p class="muted">Proteus also saves it in <code>~/.config/proteus/secret</code> on that computer.</p>
+  <button type="button" id="test-relay">Check Proteus</button>
   <div id="relay-status" class="status" role="status" aria-live="polite"></div>
   <fieldset>
-    <legend>Video links</legend>
-    <label class="choice"><input type="radio" name="videoMode" value="relay"${mode === 'relay' ? ' checked' : ''}><span>Relay through Proteus<small>Works in every app; video uses your relay's bandwidth.</small></span></label>
-    <label class="choice"><input type="radio" name="videoMode" value="direct"${mode === 'direct' ? ' checked' : ''}><span>Direct CDN links<small>Only for apps that honour required headers (AIOStreams app, Odin).</small></span></label>
+    <legend>How video plays</legend>
+    <label class="choice"><input type="radio" name="videoMode" value="relay"${mode === 'relay' ? ' checked' : ''}><span>Through your Proteus<small>Plays in every app. Video uses your home connection’s upload.</small></span></label>
+    <label class="choice"><input type="radio" name="videoMode" value="direct"${mode === 'direct' ? ' checked' : ''}><span>Straight from MovieBox<small>Spares your upload. Plays in apps that send the Referer header MovieBox’s CDN asks for, such as Odin.</small></span></label>
   </fieldset>
-  <div class="actions"><button class="primary" type="submit">Make addon link</button></div>
+  <div class="actions"><button class="primary" type="submit">Make my install link</button></div>
 </form>
 <script>
 (() => {
-  const button = document.getElementById('test-relay'), status = document.getElementById('relay-status');
+  const button = document.getElementById('test-relay'), status = document.getElementById('relay-status'), form = document.getElementById('configure-form');
   button.addEventListener('click', async () => {
-    status.textContent = 'Checking relay…'; status.className = 'status';
+    status.textContent = 'Checking Proteus…'; status.className = 'status';
     try {
-      const res = await fetch('/configure/test', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({relayUrl: document.getElementById('relay-url').value})});
-      const got = await res.json().catch(() => ({ok: false, error: 'The relay did not answer.'}));
-      status.textContent = got.ok ? 'Relay answered ok on /healthz.' : (got.error || 'The relay did not answer ok.');
+      const res = await fetch('/configure/test', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({relayUrl: form.relayUrl.value, relaySecret: form.relaySecret.value, keep: form.keep ? form.keep.value : ''})});
+      const got = await res.json().catch(() => ({ok: false, error: 'Pithos could not run the check. Try again.'}));
+      status.textContent = got.ok ? got.message : got.error;
       status.className = 'status ' + (got.ok ? 'ok' : 'bad');
-    } catch {status.textContent = 'Could not test the relay from this page.'; status.className = 'status bad';}
+    } catch {status.textContent = 'Pithos could not run the check. Try again.'; status.className = 'status bad';}
   });
 })();
 </script>`);
@@ -514,48 +580,70 @@ ${result}${noKey}
 }
 function renderInstalled(manifestUrl) {
   const url = new URL(manifestUrl), stremio = `stremio://${url.host}${url.pathname}${url.search}`;
-  return new Response(pageHtml('Pithos link ready', `
-<h1>Pithos link ready</h1>
-<p>Keep this link private: its path holds your encrypted relay configuration.</p>
+  return new Response(pageHtml('Your Pithos link', `
+<h1>Your install link is ready</h1>
+<p>Install it in Stremio, or paste it into any app that takes addon links. Keep it to yourself: it carries your Proteus details, encrypted.</p>
 <div class="card"><code id="install-url">${escapeHtml(manifestUrl)}</code>
-<div class="actions"><button class="primary" id="copy-link" type="button">Copy link</button><a class="button" href="${escapeHtml(stremio)}">Install in Stremio</a></div></div>
-<p class="muted">To change the relay or video mode, make a new link.</p>
-<p><a href="/configure">Make another link</a></p>
+<div class="actions"><a class="button primary" href="${escapeHtml(stremio)}">Install in Stremio</a><button id="copy-link" type="button">Copy link</button><span id="copy-status" class="muted" role="status"></span></div></div>
+<p class="muted">To change your Proteus or how video plays, open <b>Configure</b> on Pithos in Stremio, or <a href="/configure">make a new link</a>.</p>
 <script>
-document.getElementById('copy-link').addEventListener('click', async () => {
-  const button = this, status = document.createElement('span'); status.className = 'muted'; status.setAttribute('role', 'status');
-  try {await navigator.clipboard.writeText(document.getElementById('install-url').textContent); status.textContent = 'Copied'; button.textContent = 'Copied';}
-  catch {status.textContent = 'Select the link above and copy it.'; button.textContent = 'Copy link';}
-  button.insertAdjacentElement('afterend', status);
-});
+(() => {
+  const button = document.getElementById('copy-link'), status = document.getElementById('copy-status');
+  button.addEventListener('click', async () => {
+    try {await navigator.clipboard.writeText(document.getElementById('install-url').textContent); button.textContent = 'Copied'; status.textContent = '';}
+    catch {status.textContent = 'Select the link above and copy it.';}
+  });
+})();
 </script>`), {status: 200, headers: {'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store'}});
 }
+/* The secret from the link being reconfigured, only when the Proteus URL stays the same. */
+async function keptSecret(env, keepToken, relayUrl) {
+  const old = typeof keepToken === 'string' && keepToken ? await openConfig(env, keepToken) : null;
+  return old?.relayUrl && old.relayUrl === relayUrl ? old.relaySecret : '';
+}
+/* Check Proteus answers, then that it takes the secret and reaches MovieBox from its machine. */
 async function configureTest(request, env) {
   const text = await request.text();
   if (text.length > 12000) return json(413, {ok: false, error: 'That request is too large.'});
   let body; try {body = JSON.parse(text);} catch {return json(400, {ok: false, error: 'Send a JSON request.'});}
-  const rawUrl = typeof body?.relayUrl === 'string' ? body.relayUrl.trim() : '';
-  const relayUrl = cleanRelayUrl(rawUrl);
-  if (!relayUrl) return json(400, {ok: false, error: 'Enter a valid https relay URL (no localhost or private address).'});
+  const relayUrl = cleanRelayUrl(typeof body?.relayUrl === 'string' ? body.relayUrl.trim() : '');
+  if (!relayUrl) return json(400, {ok: false, error: 'Enter the https URL Proteus printed.'});
+  const secret = (typeof body.relaySecret === 'string' && body.relaySecret) || await keptSecret(env, body.keep, relayUrl);
   try {
     const res = await fetch(`${relayUrl}/healthz`, {signal: AbortSignal.timeout(5000)});
     const said = (await res.text().catch(() => '')).trim();
-    if (!res.ok || said !== 'ok') return json(502, {ok: false, error: 'The relay answered, but /healthz did not return ok.'});
-    return json(200, {ok: true});
-  } catch {return json(502, {ok: false, error: 'The relay did not answer at /healthz.'});}
+    if (!res.ok || said !== 'ok') return json(502, {ok: false, error: 'That URL answered, but not as Proteus. Check it against the URL Proteus printed.'});
+  } catch {return json(502, {ok: false, error: 'Proteus did not answer at that URL. Check that it is running.'});}
+  if (!secret) return json(200, {ok: true, message: 'Proteus answered. Add its secret to check that too.'});
+  try {
+    const res = await relayFetch({relay: {url: relayUrl, secret}}, `${H5_BASE}/media-player/get-domain`, {headers: webHeaders(null), timeout: 8000});
+    const said = (await res.text().catch(() => '')).trim().slice(0, 40);
+    if (res.status === 403 && said === 'bad signature') return json(400, {ok: false, error: 'Proteus turned this secret away. Copy it again from ~/.config/proteus/secret on that computer.'});
+    if (res.status === 403 && said === 'expired') return json(400, {ok: false, error: 'Proteus saw the check as expired. Set the clock right on that computer.'});
+    if ((res.status === 502 && said === 'target unreachable') || (res.status === 504 && said === 'target timed out')) return json(502, {ok: false, error: 'Proteus took the secret, but could not reach MovieBox from that computer.'});
+    if (!res.ok) return json(502, {ok: false, error: `Proteus took the secret, and MovieBox answered ${res.status}.`});
+    return json(200, {ok: true, message: 'Proteus is ready: it took the secret and reached MovieBox.'});
+  } catch {return json(502, {ok: false, error: 'Proteus stopped answering during the check. Try again.'});}
 }
 async function configureInstall(request, env, origin) {
-  if (!env?.CONFIG_KEY) return renderConfigure(env, {status: 500, message: 'This deployment has no CONFIG_KEY secret. Set CONFIG_KEY and try again.'});
+  if (!env?.CONFIG_KEY) return renderConfigure(env, {status: 500, message: 'This Pithos cannot make install links until its owner sets CONFIG_KEY.'});
   const text = await request.text();
   if (text.length > 20000) return renderConfigure(env, {status: 413, message: 'That form is too large.'});
   const form = new URLSearchParams(text);
-  const relayUrl = (form.get('relayUrl') ?? '').trim(), relaySecret = form.get('relaySecret') ?? '', videoMode = form.get('videoMode') === 'direct' ? 'direct' : 'relay';
-  const clean = cleanConfig({relayUrl, relaySecret, videoMode});
-  if (!clean) return renderConfigure(env, {status: 400, message: 'Check the relay URL and shared secret. Relay video needs a relay; direct video can run without one.', values: {relayUrl, videoMode}});
+  const relayUrl = (form.get('relayUrl') ?? '').trim(), videoMode = form.get('videoMode') === 'direct' ? 'direct' : 'relay', keepToken = form.get('keep') ?? '';
+  const cleanUrl = relayUrl ? cleanRelayUrl(relayUrl) : '';
+  const relaySecret = form.get('relaySecret') || (cleanUrl ? await keptSecret(env, keepToken, cleanUrl) : '');
+  const clean = cleanConfig({relayUrl, relaySecret, videoMode}, {requireRelay: hostNeedsRelay()});
+  if (!clean) {
+    const message = relayUrl && !cleanUrl ? 'Enter the https URL Proteus printed.'
+      : !relayUrl && !relaySecret ? 'Add your Proteus URL and secret. Pithos finds titles on MovieBox through them.'
+      : !relayUrl || !relaySecret ? 'Add both the Proteus URL and its secret.'
+      : 'Check the Proteus secret: paste it exactly as Proteus printed it.';
+    return renderConfigure(env, {status: 400, message, values: {relayUrl, videoMode}, keepToken: /^[A-Za-z0-9_-]+$/.test(keepToken) ? keepToken : ''});
+  }
   let token;
-  try {token = await sealConfig(env, clean);} catch {return renderConfigure(env, {status: 500, message: 'Could not make the link. Check CONFIG_KEY and try again.', values: {relayUrl, videoMode}});}
-  const manifestUrl = `${origin}/c/${token}/manifest.json`;
-  return renderInstalled(manifestUrl);
+  try {token = await sealConfig(env, clean);} catch {return renderConfigure(env, {status: 500, message: 'Pithos could not make the link. Try again.', values: {relayUrl, videoMode}});}
+  return renderInstalled(`${origin}/c/${token}/manifest.json`);
 }
 async function handleRequest(request, env = {}) {
   const method = request.method.toUpperCase();
@@ -573,24 +661,29 @@ async function handleRequest(request, env = {}) {
   }
   if (method !== 'GET' && method !== 'HEAD') return json(405, {error: 'Method not allowed'});
 
-  if (path === '' || path === '/') return json(200, {name: MANIFEST.name, ...(env.CONFIG_KEY ? {configure: '/configure'} : {}), health: '/healthz'});
+  if (path === '' || path === '/') return new Response(null, {status: 302, headers: {location: '/configure'}});
   if (path === '/healthz') return new Response('ok', {status: 200, headers: {'content-type': 'text/plain', ...cors}});
+  // The shared manifest only asks for setup: Stremio sees configurationRequired and opens /configure. It serves no streams.
+  if (path === '/manifest.json') return json(200, manifestFor(true));
 
   const configured = /^\/c\/([A-Za-z0-9_-]+)(\/.*)?$/.exec(path);
   if (configured) {
     const token = configured[1], sub = configured[2] || '';
     const config = await openConfig(env, token);
-    if (!config) return json(404, {error: 'Invalid configuration'});
+    if (!config) return json(404, {error: 'This install link does not open on this Pithos. Make a new one at /configure.'});
     if (sub === '/manifest.json') return json(200, manifestFor(false), {'cache-control': 'no-store'});
+    // Stremio's Configure button opens the manifest's sibling /configure.
+    if (sub === '/configure') return renderConfigure(env, {values: {relayUrl: config.relayUrl ?? '', videoMode: config.videoMode}, keepToken: token});
     const match = /^\/stream\/(movie|series)\/(.+)\.json$/.exec(sub);
     if (!match) return json(404, {error: 'Not found'});
     const timings = [], started = performance.now();
     try {
-      const streams = await streamsFor(configContext(config, `c:${token}`), match[1], match[2], timings);
+      const streams = await streamsFor(configContext(config, `c:${token}`, `${url.origin}/c/${token}/configure`), match[1], match[2], timings);
       const total = Math.round(performance.now() - started);
       return json(200, {streams}, {'cache-control': 'no-store', 'server-timing': [...timings, `total;dur=${total}`].join(', ')});
     } catch (error) {
-      console.error('pithos stream failed', error instanceof Error ? error.message : String(error));
+      // URLs can carry a signed capability or a MovieBox token; log the error without them.
+      console.error('pithos stream failed', String(error instanceof Error ? error.message : error).replace(/https?:\/\/\S+/g, '<url>'));
       return json(200, {streams: []}, {'cache-control': 'no-store'});
     }
   }

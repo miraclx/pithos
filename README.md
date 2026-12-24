@@ -1,42 +1,89 @@
 # Pithos
 
-A standalone Stremio stream addon for MovieBox. It searches MovieBox, resolves the title's play URL, and returns streams.
+Watch MovieBox films and series in Stremio. Open a title and Pithos lists its MovieBox streams beside the rest:
 
-## Direct and relayed modes
+```
+Pithos   MovieBox · 1080p · MP4 · H264 · 2.22 GB
+Pithos   MovieBox · 720p · MP4 · 477 MB
+```
 
-- **Direct video** returns the MovieBox CDN link with `behaviorHints.proxyHeaders.request.Referer: https://moviebox01.com/`. This works in apps that honour `RequiredHttpHeaders` (AIOStreams app, Odin).
-- **Relayed video** returns a Proteus relay URL signed for that CDN file, its `Referer` and a browser `User-Agent`. Range requests work and every app plays a plain HTTPS link.
-- **Lookups** normally go directly from the host. On a Cloudflare Worker, MovieBox rejects the fetch, so configure a Proteus relay: all MovieBox API calls are signed capabilities sent to the relay URL, and Proteus fetches them from your machine's IP.
-- **Per-person links.** Every install URL carries its own encrypted relay configuration. There is no shared deployment-level relay and no public plain manifest route.
+MovieBox turns away requests from Cloudflare, where Pithos runs, so Pithos looks titles up through
+[Proteus](https://github.com/miraclx/proteus) on a computer at your home. MovieBox sees your own connection.
 
-## Configure
+## Install it in Stremio
 
-On a deployment with `CONFIG_KEY` set, open `/configure`:
+Start Proteus at home:
 
-1. Enter the Proteus URL and shared secret, or leave both blank for a standalone Node host that can reach MovieBox directly.
-2. Pick video mode: relay through Proteus (default; works in all apps) or direct CDN links.
-3. Use **Test connection** to check `GET <relay>/healthz`.
-4. **Make addon link** returns a private install URL: `https://<pithos-host>/c/<token>/manifest.json`.
+    cargo install --git https://github.com/miraclx/proteus
+    proteus
 
-The config is encrypted with AES-256-GCM (key derived from `CONFIG_KEY`, the Worker secret) and carried in the path. No KV or database is used. The token is a bearer credential for those relay settings, so keep the install URL private. Changing `CONFIG_KEY` invalidates all existing links. To change settings, make a new link.
+It prints a URL and a secret:
 
-`RELAY_URL`, `RELAY_SECRET`, `PITHOS_VIDEO` and `PITHOS_ALLOW_LOCAL_RELAY` are not read. Each person brings their own relay through `/configure`; only `CONFIG_KEY` is required on the deployment.
+```
+your secret   Xq3vN8kTz0bW5mJr2Lc7Hy9Pd4Fs6Ag1Ue_Ko-iRwM8   (saved to ~/.config/proteus/secret)
+your url      https://proteus.k3v9q2m7xh4d.opentunnel.xyz
+```
 
-## Hosting
+Then make your install link:
 
-MovieBox rejects Cloudflare Worker egress for direct API calls (`440 ServiceNotAvailable`). Use one of:
+1. Open [pithos.miraclx.workers.dev/configure](https://pithos.miraclx.workers.dev/configure).
+2. Paste the URL and the secret, and press **Check Proteus**. It answers
+   `Proteus is ready: it took the secret and reached MovieBox.`
+3. Pick how video plays (next section) and press **Make my install link**.
+4. Press **Install in Stremio**.
 
-- **Cloudflare Worker + Proteus relay**: deploy the Worker, set `CONFIG_KEY` with `wrangler secret put CONFIG_KEY`, open `/configure`, and point it at a running Proteus node.
-- **Standalone Node host** with ordinary internet egress (home machine or non-Cloudflare host): `CONFIG_KEY=... node server.js`. Listens on `PORT` (default 8788). Direct mode works with no Proteus.
+Keep the link to yourself. It carries your Proteus details, encrypted, and anyone holding it can play MovieBox
+through your Proteus. To change something later, open **Configure** on Pithos in Stremio.
 
-Proteus is a separate project: https://github.com/miraclx/proteus. Install it with
-`cargo install --git https://github.com/miraclx/proteus`. It passes the target’s response headers back, which is how MovieBox’s API token reaches Pithos.
+## Pick how video plays
 
-## Run and test
+- **Through your Proteus.** Plays in every app, Stremio included. The video comes from your home connection, so a
+  2 GB film sends 2 GB up your line.
+- **Straight from MovieBox.** Your app fetches the video from MovieBox itself and your upload stays free. It plays
+  in apps that send the Referer header MovieBox asks for, such as Odin.
 
-    npm test
-    CONFIG_KEY=... node server.js     # standalone; make a link at /configure
-    npx wrangler deploy               # Worker; use /configure
+Lookups go through your Proteus either way.
+
+## Run your own Pithos
+
+On Cloudflare Workers:
+
+    git clone https://github.com/miraclx/pithos && cd pithos
+    npx wrangler deploy
+    openssl rand -base64 32 | npx wrangler secret put CONFIG_KEY
+
+Then open `https://pithos.<your-subdomain>.workers.dev/configure`. `CONFIG_KEY` encrypts every install link, so
+set it once: a new key turns every existing link off.
+
+On a computer outside Cloudflare, Pithos reaches MovieBox itself, and **Straight from MovieBox** needs no Proteus:
+
+    CONFIG_KEY='a long random string you keep' node server.js
+
+```
+Pithos on http://127.0.0.1:8788
+```
+
+It answers on that computer only; `PORT` changes the port.
+
+## Reference
+
+| Path | Serves |
+| ---- | ------ |
+| `/configure` | the setup page |
+| `/manifest.json` | a manifest that sends Stremio to setup |
+| `/c/<link>/manifest.json` | your addon |
+| `/c/<link>/configure` | setup, filled in from your link |
+| `/healthz` | `ok` |
+
+- **The link** is your Proteus URL, secret and video choice, sealed with AES-256-GCM under SHA-256 of `CONFIG_KEY`.
+- **Each lookup** is a Proteus link signed for one MovieBox URL, its method and its headers, good for five minutes.
+- **Each video link** is signed for one file, `GET` and `HEAD` only, good for a day. Stremio asks for fresh ones
+  when you open a title.
+- **Stream responses** carry a `Server-Timing` header with the time each lookup stage took.
+
+## Contributing
+
+Issues and PRs welcome. Before a change: `npm test` (no install needed, Node 20 or newer).
 
 ## License
 

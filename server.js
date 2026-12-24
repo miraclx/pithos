@@ -1,4 +1,4 @@
-// Run Pithos outside Cloudflare: node server.js (MovieBox rejects Cloudflare Worker fetch with 440).
+// Run Pithos on a machine outside Cloudflare: CONFIG_KEY=... node server.js. MovieBox answers lookups from here directly.
 import http from 'node:http';
 import worker from './src/index.js';
 
@@ -25,8 +25,9 @@ const server = http.createServer(async (req, res) => {
     }
     res.end();
   } catch (error) {
-    res.writeHead(500, {'content-type': 'text/plain'});
-    res.end(String(error));
+    console.error('pithos request failed', error instanceof Error ? error.name : 'error');
+    if (!res.headersSent) res.writeHead(500, {'content-type': 'text/plain'});
+    res.end('Pithos hit an error. Try again.');
   }
 });
 server.listen(port, '127.0.0.1', () => console.log(`Pithos on http://127.0.0.1:${port}`));

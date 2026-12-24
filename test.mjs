@@ -31,6 +31,7 @@ assert.equal(streams[0].url, 'https://cdn.test/a.mp4');
 assert.deepEqual(streams[0].behaviorHints.proxyHeaders.request, {Referer: 'https://moviebox01.com/'});
 assert.equal(streams[0].behaviorHints.videoSize, 2384185439);
 assert.deepEqual(streams[1].behaviorHints.proxyHeaders.request, {Referer: 'https://moviebox01.com/', Cookie: 'x=1'});
+assert.equal(streams[0].behaviorHints.notWebReady, true, 'Stremio applies proxyHeaders only to notWebReady streams');
 
 // Mock MovieBox end to end: manifest, stream call, headers, and required Referer.
 const realFetch = globalThis.fetch, calls = [];
@@ -52,8 +53,12 @@ try {
   assert.equal(res.status, 200);
   const manifest = await res.json();
   assert.equal(manifest.name, 'Pithos');
-  assert.equal(manifest.behaviorHints.configurable, false);
+  assert.deepEqual(manifest.behaviorHints, {configurable: true, configurationRequired: false});
   assert.deepEqual(manifest.resources, ['stream']);
+  assert.deepEqual(manifest.types, ['movie', 'series']);
+  assert.deepEqual(manifest.idPrefixes, ['tt']);
+  assert.deepEqual(manifest.catalogs, []);
+  assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
   res = await worker.fetch(new Request(`https://pithos.test/c/${directToken}/stream/movie/tt99999999.json`), testEnv);
   assert.equal(res.status, 200);
   const timing = res.headers.get('server-timing') ?? '';
@@ -74,7 +79,10 @@ try {
   assert.deepEqual(await res.json(), {streams: []});
   res = await worker.fetch(new Request('https://pithos.test/healthz'));
   assert.equal(await res.text(), 'ok');
-  assert.equal((await worker.fetch(new Request('https://pithos.test/manifest.json'), testEnv)).status, 404, 'no shared env manifest');
+  res = await worker.fetch(new Request('https://pithos.test/manifest.json'), testEnv);
+  assert.deepEqual((await res.json()).behaviorHints, {configurable: true, configurationRequired: true}, 'the shared manifest only asks for setup');
+  res = await worker.fetch(new Request('https://pithos.test/'), testEnv);
+  assert.deepEqual([res.status, res.headers.get('location')], [302, '/configure']);
   assert.equal((await worker.fetch(new Request('https://pithos.test/stream/movie/tt99999999.json'), testEnv)).status, 404, 'no shared env stream');
 } finally {globalThis.fetch = realFetch;}
 
@@ -113,6 +121,7 @@ assert.equal(await openConfig({CONFIG_KEY: 'another key'}, token), null);
 assert.equal(await openConfig(configEnv, token.slice(0, -2) + 'AA'), null);
 assert.equal(await openConfig(configEnv, 'bad'), null);
 await assert.rejects(sealConfig(configEnv, {videoMode: 'relay'}));
+assert.equal(cleanConfig({videoMode: 'direct'}, {requireRelay: true}), null, 'a Worker-made link needs a Proteus');
 assert.equal(cleanRelayUrl('http://127.0.0.1:8787'), null);
 assert.equal(cleanRelayUrl('https://192.168.1.5'), null);
 assert.equal(cleanRelayUrl('https://localhost:8787'), null);
@@ -141,10 +150,12 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
     if (href === 'https://proteus.test/healthz') return new Response('ok');
     if (href.startsWith('https://proteus.test/s/')) {
       const cap = href.slice('https://proteus.test/s/'.length), [body, signature] = cap.split('.');
-      assert.equal(createHmac('sha256', 'relay-secret').update(body).digest('base64url'), signature, 'capability is signed for the relay secret');
+      if (createHmac('sha256', 'relay-secret').update(body).digest('base64url') !== signature) return new Response('bad signature', {status: 403});
       const claim = JSON.parse(Buffer.from(body, 'base64url').toString());
       assert.equal(claim.m, method);
-      if (claim.h?.authorization) relayed.push({claim, headers: claim.h});
+      // Proteus refuses a body whose SHA-256 differs from the signed b.
+      if (claim.b !== undefined && claim.b !== createHash('sha256').update(init.body ?? '').digest('base64url')) return new Response('body mismatch', {status: 403});
+      if (claim.h?.authorization) relayed.push({claim, headers: claim.h, body: init.body});
       return target(claim.u, claim.h ?? {}, init.body);
     }
     if (href.startsWith('https://pithos.test/')) throw new Error('local request went through fetch: ' + href);
@@ -153,9 +164,14 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
   try {
     let res = await worker.fetch(new Request('https://pithos.test/configure'), configEnv);
     assert.equal(res.status, 200); let html = await res.text();
-    assert.ok(html.includes('Proteus relay') && html.includes('name="relayUrl"') && html.includes('id="test-relay"'));
-    res = await worker.fetch(new Request('https://pithos.test/configure/test', {method: 'POST', body: JSON.stringify({relayUrl: 'https://proteus.test'})}), configEnv);
-    assert.deepEqual([res.status, await res.json()], [200, {ok: true}]);
+    assert.ok(html.includes('Your Proteus') && html.includes('name="relayUrl"') && html.includes('id="test-relay"'));
+    const check = async (body) => {const got = await worker.fetch(new Request('https://pithos.test/configure/test', {method: 'POST', body: JSON.stringify(body)}), configEnv); return [got.status, await got.json()];};
+    let [status, said] = await check({relayUrl: 'https://proteus.test'});
+    assert.equal(status, 200); assert.match(said.message, /Add its secret/);
+    [status, said] = await check({relayUrl: 'https://proteus.test', relaySecret: 'relay-secret'});
+    assert.equal(status, 200); assert.match(said.message, /reached MovieBox/);
+    [status, said] = await check({relayUrl: 'https://proteus.test', relaySecret: 'wrong-secret'});
+    assert.equal(status, 400); assert.match(said.error, /turned this secret away/);
     res = await worker.fetch(new Request('https://pithos.test/configure/test', {method: 'POST', body: JSON.stringify({relayUrl: 'https://127.0.0.1'})}), configEnv);
     assert.equal(res.status, 400);
     res = await worker.fetch(new Request('https://pithos.test/configure', {method: 'POST', body: new URLSearchParams({relayUrl: 'https://proteus.test', relaySecret: 'relay-secret', videoMode: 'relay'})}), configEnv);
@@ -163,7 +179,7 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
     const found = /https:\/\/pithos\.test\/c\/([A-Za-z0-9_-]+)\/manifest\.json/.exec(html); assert.ok(found, 'install link shown');
     configuredToken = found[1];
     res = await worker.fetch(new Request(`https://pithos.test/c/${configuredToken}/manifest.json`), configEnv);
-    assert.equal(res.status, 200); const manifest = await res.json(); assert.equal(manifest.name, 'Pithos'); assert.equal(manifest.behaviorHints.configurable, false);
+    assert.equal(res.status, 200); const manifest = await res.json(); assert.equal(manifest.name, 'Pithos'); assert.equal(manifest.behaviorHints.configurationRequired, false);
     res = await worker.fetch(new Request(`https://pithos.test/c/${configuredToken}/stream/movie/tt99999999.json`), configEnv);
     assert.equal(res.status, 200); let streams = (await res.json()).streams; assert.equal(streams.length, 1);
     assert.ok(streams[0].url.startsWith('https://proteus.test/s/'), 'video relayed when videoMode is relay');
@@ -173,6 +189,9 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
     assert.match(videoClaim.h['User-Agent'], /^Mozilla\/5\.0 /);
     assert.ok(streams[0].url.includes('.'));
     assert.ok(relayed.some(one => one.claim.u.includes('/subject-api/search/v2') && one.headers.authorization === 'Bearer tok-1'));
+    const searchClaim = relayed.find(one => one.claim.m === 'POST');
+    assert.equal(searchClaim.claim.b, createHash('sha256').update(searchClaim.body).digest('base64url'), 'a POST lookup signs its body');
+    assert.ok(relayed.filter(one => one.claim.m === 'GET').every(one => one.claim.b === undefined), 'a GET lookup has no body to sign');
     assert.ok(relayed.some(one => one.claim.u.includes('/subject/play') && one.headers.authorization === 'Bearer tok-2' && one.headers.referer.startsWith('https://moviebox.ph/spa/videoPlayPage/')));
     assert.ok(!mockCalls.some(one => one.href.startsWith('https://apig.inmoviebox.com') || one.href.includes('/subject/play')), 'lookup never goes direct with a relay');
     // Direct video with relayed lookup: headers hint stays, lookup still uses the relay; the same token works after changing mode only through a new token.
@@ -186,13 +205,94 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
     assert.equal((await worker.fetch(new Request('https://pithos.test/c/not-a-token/manifest.json'), configEnv)).status, 404);
     assert.equal((await worker.fetch(new Request('https://pithos.test/c/not-a-token/stream/movie/tt99999999.json'), configEnv)).status, 404);
     assert.equal((await worker.fetch(new Request('https://pithos.test/configure', {method: 'POST', body: new URLSearchParams({videoMode: 'direct'})}), {})).status, 500);
-    // The install page no longer has an Open manifest button or any plain-env wording.
+    // The install page no longer has an Open manifest button or any plain-env wording, and its copy button finds itself.
     assert.ok(!html.includes('Open manifest') && !html.includes('Plain <a href="/manifest.json">'));
+    assert.ok(html.includes("getElementById('copy-link')") && !html.includes('= this'));
+    // Stremio's Configure button: the form comes back filled in, without the secret, and a blank secret keeps the old one.
+    res = await worker.fetch(new Request(`https://pithos.test/c/${configuredToken}/configure`), configEnv);
+    html = await res.text();
+    assert.ok(html.includes('value="https://proteus.test"') && html.includes(`name="keep" value="${configuredToken}"`));
+    assert.ok(!html.includes('value="relay-secret'), 'the secret never reaches the page');
+    [status, said] = await check({relayUrl: 'https://proteus.test', keep: configuredToken});
+    assert.match(said.message, /reached MovieBox/, 'the check uses the kept secret');
+    res = await worker.fetch(new Request('https://pithos.test/configure', {method: 'POST', body: new URLSearchParams({relayUrl: 'https://proteus.test', relaySecret: '', videoMode: 'direct', keep: configuredToken})}), configEnv);
+    const kept = /\/c\/([A-Za-z0-9_-]+)\/manifest\.json/.exec(await res.text());
+    assert.deepEqual(await openConfig(configEnv, kept[1]), {...config, videoMode: 'direct'});
+    res = await worker.fetch(new Request('https://pithos.test/configure', {method: 'POST', body: new URLSearchParams({relayUrl: 'https://other.test', relaySecret: '', videoMode: 'relay', keep: configuredToken})}), configEnv);
+    assert.equal(res.status, 400, 'a kept secret never moves to another Proteus');
     // With no per-person token, deployment env relay values are ignored: there is no shared manifest or stream.
     const env = {CONFIG_KEY: 'key', RELAY_URL: 'https://proteus.test', RELAY_SECRET: 'relay-secret', PITHOS_VIDEO: 'direct'};
-    assert.equal((await worker.fetch(new Request('https://pithos.test/manifest.json'), env)).status, 404);
+    res = await worker.fetch(new Request('https://pithos.test/manifest.json'), env);
+    const shared = await res.text();
+    assert.ok(!shared.includes('proteus.test') && JSON.parse(shared).behaviorHints.configurationRequired);
     assert.equal((await worker.fetch(new Request('https://pithos.test/stream/movie/tt99999999.json'), env)).status, 404);
   } finally {globalThis.fetch = realFetch;}
+}
+
+// A search that fails on every host is not remembered as an empty answer: the next request asks MovieBox again.
+{
+  let failing = true, searches = 0;
+  globalThis.fetch = async (url) => {
+    const href = String(url);
+    const json = (data, extra = {}) => new Response(JSON.stringify(data), {status: 200, headers: {'content-type': 'application/json', ...extra}});
+    if (href.includes('/meta/movie/tt66666666.json')) return json({meta: {name: 'Flaky Film', releaseInfo: '2026'}});
+    if (href.includes('apig.inmoviebox.com')) return json({}, {'x-user': JSON.stringify({token: 'tok-flaky'})});
+    if (href.includes('/subject-api/search/v2')) {searches++; return failing ? new Response('busy', {status: 503}) : json({data: {results: [{subjects: [{subjectType: 1, title: 'Flaky Film', releaseDate: '2026-01-01', subjectId: '7', detailUrl: 'https://movie-box.co/detail/flaky-film-abc'}]}]}});}
+    if (href.includes('/media-player/get-domain')) return json({data: 'https://moviebox.ph'});
+    if (href.includes('/detail?detailPath=flaky-film-abc')) return json({data: {subject: {subjectId: '7'}}});
+    if (href.includes('/subject/play')) return json({data: {streams: [{url: 'https://cdn.test/flaky.mp4', resolutions: '720', size: '1000', duration: 6000}]}});
+    throw new Error('unexpected fetch ' + href);
+  };
+  const env = {CONFIG_KEY: 'flaky-key'}, tok = await sealConfig(env, {videoMode: 'direct'});
+  try {
+    let res = await worker.fetch(new Request(`https://pithos.test/c/${tok}/stream/movie/tt66666666.json`), env);
+    const [trouble, ...rest] = (await res.json()).streams;
+    assert.equal(rest.length, 0); assert.match(trouble.title, /MovieBox isn’t answering/);
+    assert.equal(trouble.url, undefined); assert.equal(trouble.externalUrl, `https://pithos.test/c/${tok}/configure`);
+    assert.ok(searches > 1, 'every host was tried');
+    failing = false;
+    res = await worker.fetch(new Request(`https://pithos.test/c/${tok}/stream/movie/tt66666666.json`), env);
+    assert.match(res.headers.get('server-timing') ?? '', /desc=miss/);
+    assert.equal((await res.json()).streams[0].url, 'https://cdn.test/flaky.mp4');
+  } finally {globalThis.fetch = realFetch;}
+}
+
+// When the lookup fails, one stream says why and what to do: Proteus down, secret refused, MovieBox down, out of time.
+{
+  const realNow = Date.now, env = {CONFIG_KEY: 'trouble-key'};
+  let mode = 'down', jump = 0, signed = 0;
+  globalThis.fetch = async (url) => {
+    const href = String(url);
+    if (href.includes('/meta/movie/tt55555555.json')) return new Response(JSON.stringify({meta: {name: 'Some Film', releaseInfo: '2026'}}));
+    if (href.startsWith('https://home.test/')) {
+      if (mode === 'down') throw new TypeError('fetch failed');
+      if (href === 'https://home.test/healthz') return new Response('ok');
+      signed++;
+      const [body, sig] = href.slice('https://home.test/s/'.length).split('.');
+      if (createHmac('sha256', 'home-secret').update(body).digest('base64url') !== sig) return new Response('bad signature', {status: 403});
+      if (mode === 'moviebox') return new Response('target unreachable', {status: 502});
+      if (mode === 'slow') {jump += 20000; return new Response('busy', {status: 503});}
+    }
+    throw new Error('unexpected fetch ' + href);
+  };
+  Date.now = () => realNow() + jump;
+  const troubleFor = async (secret) => {
+    const tok = await sealConfig(env, {relayUrl: 'https://home.test', relaySecret: secret, videoMode: 'relay'});
+    const {streams} = await (await worker.fetch(new Request(`https://pithos.test/c/${tok}/stream/movie/tt55555555.json`), env)).json();
+    assert.equal(streams.length, 1); assert.equal(streams[0].url, undefined);
+    assert.equal(streams[0].externalUrl, `https://pithos.test/c/${tok}/configure`, 'selecting it opens setup');
+    return streams[0].title;
+  };
+  try {
+    assert.match(await troubleFor('home-secret'), /can’t reach your Proteus/);
+    mode = 'ok';
+    assert.match(await troubleFor('wrong-secret'), /turned Pithos’s secret away/);
+    mode = 'moviebox';
+    assert.match(await troubleFor('home-secret'), /MovieBox isn’t answering/);
+    mode = 'slow'; signed = 0;
+    assert.match(await troubleFor('home-secret'), /took too long/);
+    assert.equal(signed, 1, 'the budget cuts the retries short');
+  } finally {globalThis.fetch = realFetch; Date.now = realNow;}
 }
 
 console.log('pithos tests passed');
