@@ -390,7 +390,8 @@ export function streamsFromPlay(playData, opts = {}) {
 async function streamsForConfig(ctx, playData, opts) {
   const base = candidateStreams(playData, opts);
   if (ctx.videoMode !== 'relay' || !ctx.relay) return base.map(({request, videoSize, ...stream}) => ({...stream, behaviorHints: {proxyHeaders: {request}, ...(videoSize ? {videoSize} : {})}}));
-  const exp = Math.floor(Date.now() / 1000) + 7 * 86400;
+  // A day: past any watch session and the hub’s six-hour failover copy, while a link that leaks stops working the next day.
+  const exp = Math.floor(Date.now() / 1000) + 86400;
   return Promise.all(base.map(async ({request, videoSize, ...stream}) => {
     // The CDN rejects a request without a browser-like User-Agent. Sign one for the relay so the player's UA does not matter.
     const cap = await signCapability(ctx.relay.secret, {u: stream.url, m: ['GET', 'HEAD'], h: {...request, 'User-Agent': WEB_UA}, exp});

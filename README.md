@@ -30,8 +30,7 @@ MovieBox rejects Cloudflare Worker egress for direct API calls (`440 ServiceNotA
 - **Standalone Node host** with ordinary internet egress (home machine or non-Cloudflare host): `CONFIG_KEY=... node server.js`. Listens on `PORT` (default 8788). Direct mode works with no Proteus.
 
 Proteus is a separate project: https://github.com/miraclx/proteus. Install it with
-`cargo install --git https://github.com/miraclx/proteus`. The current version forwards the `x-user` response
-header that MovieBox uses for API tokens.
+`cargo install --git https://github.com/miraclx/proteus`. It passes the target’s response headers back, which is how MovieBox’s API token reaches Pithos.
 
 ## Run and test
 
