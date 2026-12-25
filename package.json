@@ -11,6 +11,7 @@
   "engines": {"node": ">=20"},
   "scripts": {
     "test": "node test.mjs",
+    "live": "node live.mjs",
     "start": "node server.js",
     "dev": "npx wrangler dev",
     "deploy": "npx wrangler deploy"

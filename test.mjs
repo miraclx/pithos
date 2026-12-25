@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 const BROWSER = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
 import {createHash, createHmac} from 'node:crypto';
-import worker, {cleanConfig, cleanRelayUrl, hmacMd5B64, md5Hex, openConfig, pickCandidate, sealConfig, signCapability, streamsFromPlay} from './src/index.js';
+import worker, {cleanConfig, cleanRelayUrl, configContext, hmacMd5B64, md5Hex, openConfig, pickCandidate, sealConfig, signCapability, streamsFor, streamsFromPlay} from './src/index.js';
 
 assert.equal(md5Hex('abc'), createHash('md5').update('abc').digest('hex'));
 assert.equal(md5Hex(''), 'd41d8cd98f00b204e9800998ecf8427e');
@@ -114,9 +114,26 @@ try {
   } finally {globalThis.fetch = realFetch;}
 }
 
-// Proteus capability vector and encrypted stateless configuration.
-assert.equal(await signCapability('proteus-example-secret', {u: 'https://example.com/clip.mp4', m: 'GET', exp: 4102444800}),
-  'eyJ1IjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9jbGlwLm1wNCIsIm0iOiJHRVQiLCJleHAiOjQxMDI0NDQ4MDB9.ZYM0OcTJh9uMD33qB_HqlHD3q0_QYNHjcsp8-Dn4Rl8');
+// Proteus's capability vectors (its vectors/capability.json), signed with a secret Proteus accepts (32 bytes or more),
+// then encrypted stateless configuration.
+const VECTORS = [
+  {
+    secret: 'example-secret-for-the-proteus-test-vectors',
+    payload: '{"u":"https://example.com/clip.mp4","m":"GET","exp":4102444800}',
+    capability: 'eyJ1IjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9jbGlwLm1wNCIsIm0iOiJHRVQiLCJleHAiOjQxMDI0NDQ4MDB9.bwn2E4rex6j878V4IuLLDE4SP63fMBK7PJVM0USTA5Q',
+  },
+  {
+    secret: 'example-secret-for-the-proteus-test-vectors',
+    body: '{"query":"example"}',
+    payload: '{"u":"https://example.com/search","m":"POST","b":"OOdiz61jGTMitUdLwsbt-4vrK6E5H3lpUfmiVbnRZZ0","exp":4102444800}',
+    capability: 'eyJ1IjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9zZWFyY2giLCJtIjoiUE9TVCIsImIiOiJPT2RpejYxakdUTWl0VWRMd3NidC00dnJLNkU1SDNscFVmbWlWYm5SWlowIiwiZXhwIjo0MTAyNDQ0ODAwfQ.fy_5mhijV3K7aVB2pw1Lf_k1FonMN-8dJFFOWK8NpiQ',
+  },
+];
+for (const vector of VECTORS) {
+  assert.ok(Buffer.byteLength(vector.secret) >= 32, 'Proteus refuses a secret under 32 bytes');
+  assert.equal(await signCapability(vector.secret, JSON.parse(vector.payload)), vector.capability);
+  if (vector.body) assert.equal(JSON.parse(vector.payload).b, createHash('sha256').update(vector.body).digest('base64url'));
+}
 const configEnv = {CONFIG_KEY: 'test config key, long enough'}, config = {relayUrl: 'https://proteus.test', relaySecret: 'relay-secret', videoMode: 'relay'};
 const token = await sealConfig(configEnv, config);
 assert.match(token, /^[A-Za-z0-9_-]+$/); assert.ok(!token.includes('relay-secret'));
@@ -418,6 +435,74 @@ const TV_STAND_IN = {code: 0, message: 'ok', data: {resources: [{url: 'https://m
     assert.deepEqual(puts.sort(), ['https://shared.pithos/moviebox/mobile-token', 'https://shared.pithos/moviebox/player-domain', 'https://shared.pithos/moviebox/tv-token']);
     for (const [key, body] of store) assert.ok(![first, second].some(tok => key.includes(tok) || body.includes(tok)), 'nothing per link in the shared cache');
   } finally {globalThis.fetch = realFetch; Date.now = realNow; delete globalThis.caches;}
+}
+
+// Through Proteus: no DASH, whose manifest builds segment addresses Proteus can't sign one by one, and HLS ends in
+// /stream.m3u8 for a Proteus that takes a name after the link. An earlier Proteus answers 404 to that, so it gets the
+// plain link. Straight from MovieBox, DASH stays.
+{
+  const PLAY = {code: 0, message: 'ok', data: {
+    streams: [{url: 'https://cdn.test/film.mp4', resolutions: '720', duration: 6000}],
+    hls: [{url: 'https://cdn.test/hls/master.m3u8', resolutions: '1080', duration: 6000}],
+    dash: [{url: 'https://cdn.test/dash/film.mpd', resolutions: '2160', duration: 6000}],
+  }};
+  const probes = [];
+  globalThis.fetch = async (url) => {
+    const href = String(url);
+    const json = (data, extra = {}) => new Response(JSON.stringify(data), {status: 200, headers: {'content-type': 'application/json', ...extra}});
+    if (href.includes('/meta/movie/tt22222222.json')) return json({meta: {name: 'Format Film', releaseInfo: '2026'}});
+    const relayed = /^https:\/\/(new|old)\.proteus\.test\/s\/(.+)$/.exec(href);
+    if (!relayed) throw new Error('unexpected fetch ' + href);
+    if (relayed[2] === 'probe/stream.m3u8') {probes.push(relayed[1]); return relayed[1] === 'new' ? new Response('malformed', {status: 400}) : new Response('', {status: 404});}
+    const target = JSON.parse(Buffer.from(relayed[2].split('.')[0], 'base64url').toString()).u;
+    if (target.includes('apig.inmoviebox.com')) return json({}, {'x-user': JSON.stringify({token: 'tok-format'})});
+    if (target.includes('/subject-api/search/v2')) return json({data: {results: [{subjects: [{subjectType: 1, title: 'Format Film', releaseDate: '2026-03-01', subjectId: '77', detailUrl: ''}]}]}});
+    if (target.includes('/media-player/get-domain')) return json({data: 'https://moviebox.ph'});
+    if (target.includes('/visitor-login')) return json({code: 0, data: {token: 'tv-format'}});
+    if (target.includes('/wefeed-tv-bff/subject/play-info/v2')) return json({code: 0, data: {resources: []}});
+    if (target.includes('/subject/play')) return json(PLAY);
+    throw new Error('unexpected target ' + target);
+  };
+  const env = {CONFIG_KEY: 'format-key'};
+  const streamsThrough = async (relayUrl) => {
+    const tok = await sealConfig(env, {relayUrl, relaySecret: 'example-secret-for-the-proteus-test-vectors', videoMode: 'relay'});
+    return (await (await worker.fetch(new Request(`https://pithos.test/c/${tok}/stream/movie/tt22222222.json`), env)).json()).streams;
+  };
+  const claimOf = (link) => JSON.parse(Buffer.from(link.split('/s/')[1].split('.')[0], 'base64url').toString());
+  try {
+    let streams = await streamsThrough('https://new.proteus.test');
+    assert.deepEqual(streams.map(stream => stream.title), ['1080p · HLS', '720p · MP4'], 'no DASH through Proteus');
+    assert.ok(streams[0].url.endsWith('/stream.m3u8'));
+    assert.equal(claimOf(streams[0].url).u, 'https://cdn.test/hls/master.m3u8');
+    assert.ok(!streams[1].url.split('/s/')[1].includes('/'), 'a file keeps the plain link');
+    assert.ok(streams.every(stream => !('kind' in stream)));
+    streams = await streamsThrough('https://old.proteus.test');
+    assert.deepEqual(streams.map(stream => stream.title), ['1080p · HLS', '720p · MP4']);
+    assert.ok(!streams[0].url.split('/s/')[1].includes('/'), 'an earlier Proteus gets the plain link');
+    await streamsThrough('https://new.proteus.test');
+    assert.deepEqual(probes, ['new', 'old'], 'each Proteus is asked once');
+    const direct = streamsFromPlay(PLAY.data);
+    assert.deepEqual(direct.map(stream => stream.url), ['https://cdn.test/dash/film.mpd', 'https://cdn.test/hls/master.m3u8', 'https://cdn.test/film.mp4']);
+    assert.ok(direct.every(stream => !('kind' in stream)));
+  } finally {globalThis.fetch = realFetch;}
+}
+
+// The live check (npm run live) sees a copy of every answer the flow gets, and each failed call, while the flow reads its own.
+{
+  globalThis.fetch = async (url) => {
+    const href = String(url);
+    if (href.includes('/meta/movie/tt11111111.json')) return new Response(JSON.stringify({meta: {name: 'Watched Film', releaseInfo: '2026'}}));
+    if (href.includes('apig.inmoviebox.com')) return new Response('{}', {headers: {'x-user': JSON.stringify({token: 'tok-watched'})}});
+    throw new TypeError('fetch failed');
+  };
+  const seen = [], ctx = configContext({videoMode: 'direct'}, 'watched', 'https://pithos.test/configure');
+  ctx.watch = (url, res, error) => seen.push([new URL(url).host, res ? res.status : String(error.message)]);
+  try {
+    const streams = await streamsFor(ctx, 'movie', 'tt11111111');
+    assert.match(streams[0].title, /MovieBox isn’t answering/);
+    assert.deepEqual(seen.find(([host]) => host === 'v3-cinemeta.strem.io'), ['v3-cinemeta.strem.io', 200]);
+    assert.ok(seen.some(([host, said]) => host === 'api3.aoneroom.com' && said === 'fetch failed'), 'a failed call is seen too');
+  } finally {globalThis.fetch = realFetch;}
 }
 
 console.log('pithos tests passed');

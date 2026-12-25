@@ -1,5 +1,7 @@
 # Pithos
 
+[![MovieBox check](https://github.com/miraclx/pithos/actions/workflows/live.yml/badge.svg)](https://github.com/miraclx/pithos/actions/workflows/live.yml)
+
 Watch MovieBox films and series in Stremio. Open a title and Pithos lists its MovieBox streams, one per quality,
 beside the rest.
 
@@ -80,6 +82,30 @@ It answers on that computer only; `PORT` changes the port.
 - **Each video link** is signed for one file, `GET` and `HEAD` only, good for a day. Stremio asks for fresh ones
   when you open a title.
 - **Stream responses** carry a `Server-Timing` header with the time each lookup stage took.
+
+## Know when MovieBox changes
+
+MovieBox changes how its apps fetch video every so often, and Pithos finds nothing until it catches up. Every six hours,
+GitHub plays a film and an episode for real, the way Pithos does, and the badge at the top turns red when a step breaks.
+The same check runs from any computer:
+
+    npm run live
+
+It follows each title from Stremio's name for it to the first bytes of its video, and checks that the video is the
+title itself, not the short stand-in clip MovieBox sometimes sends:
+
+```
+Elf (movie tt0319343), 3.4 s
+  ok    lookup   Cinemeta names it Elf (2003)
+  ok    token    visitor token from apig.inmoviebox.com
+  ok    search   22 results
+  ok    subject  "Elf", subject 5818215316253462312, page 4eQykofuNV6
+  ok    play     website: 0 files, 1 stand-in; TV app: 5 files; Pithos lists 2
+  ok    file     480p · MP4 · H264: 206 video/mp4, 436 MB, MP4, 1h36m, from bcdnt.hakunaymatata.com
+```
+
+When a step breaks, it names that step and what MovieBox answered. When MovieBox turns away the network the check runs
+from, it says that instead, since MovieBox itself has not changed.
 
 ## Contributing
 

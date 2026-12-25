@@ -1,0 +1,24 @@
+# Every six hours, play a film and an episode from MovieBox for real (npm run live), so a change on MovieBox's side
+# turns this red and GitHub emails the owner. Needs no secrets: the app key it signs with is public in src/index.js.
+name: MovieBox check
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: live
+  cancel-in-progress: false
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm run live

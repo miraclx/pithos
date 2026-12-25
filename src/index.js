@@ -38,7 +38,7 @@ const TV_PACKAGE = {package_name: 'com.community.mbox.tv', version_code: 5004002
 const TV_UA = 'Dalvik/2.1.0 (Linux; U; Android 11; BRAVIA 4K VH2 Build/RP1A.200720.011)';
 /* MovieBox's stand-ins: anything under two minutes, its /other/ notice files, and the clips other clients list. */
 const STAND_IN = /aoneroom\.com\/other\/|\/notice\.mp4|80da52722ee7de7a4303290af6783424|b164fbfb4347792950bdfbfb563d39d9|9a0461bc39da389663bf3dbb17091d3f|1c7de0bd3393702d9191801f15f88f8d/i;
-const isStandIn = (entry, url) => STAND_IN.test(url) || (Number(entry.duration) > 0 && Number(entry.duration) < 120);
+export const isStandIn = (entry, url) => STAND_IN.test(url) || (Number(entry.duration) > 0 && Number(entry.duration) < 120);
 const TOKEN_MS = 10 * 60 * 1000, DOMAIN_MS = 60 * 60 * 1000;
 const WAIT = 7000;
 // The whole stream request, error stream included, answers inside 15 s, a common addon timeout in Stremio
@@ -168,13 +168,18 @@ export async function openConfig(env, token) {
     return cleanConfig(got);
   } catch {return null;}
 }
-const configContext = (config, cacheKey, setupUrl) => ({
+export const configContext = (config, cacheKey, setupUrl) => ({
   cacheKey, setupUrl, videoMode: config.videoMode, deadline: Date.now() + BUDGET,
   relay: config.relayUrl ? {url: config.relayUrl, secret: config.relaySecret} : null,
   trouble: '', late: false, // what went wrong on the way, for the error stream
 });
 /* Milliseconds this call may take: its own timeout, cut to what is left of the request's budget. */
 const timeLeft = (ctx, want) => Math.min(want, (ctx.deadline ?? Infinity) - Date.now());
+/* The live check (live.mjs) sets ctx.watch to see a copy of each answer the flow gets, or the error, as it happens. */
+function watched(ctx, url, pending) {
+  if (typeof ctx.watch !== 'function') return pending;
+  return pending.then(res => {ctx.watch(url, res.clone()); return res;}, error => {ctx.watch(url, null, error); throw error;});
+}
 const sha256B64url = async (text) => bytesToB64url(new Uint8Array(await crypto.subtle.digest('SHA-256', enc(text))));
 /* Proteus capabilities: base64url(JSON claim) + '.' + base64url(HMAC-SHA256(secret, body)). Matches vectors/capability.json. */
 export async function signCapability(secret, claim) {
@@ -190,13 +195,13 @@ async function relayFetch(ctx, url, {method = 'GET', headers: given, body, timeo
   if (ms < LEAST) {ctx.late = true; throw new Error('out of time');}
   const signal = AbortSignal.timeout(ms);
   method = method.toUpperCase();
-  if (!ctx.relay) return fetch(url, {method, headers: given, body, signal});
+  if (!ctx.relay) return watched(ctx, url, fetch(url, {method, headers: given, body, signal}));
   const headers = {};
   if (given) for (const [name, value] of new Headers(given)) headers[name] = value;
   const claim = {u: url, m: method, h: headers, exp: Math.floor(Date.now() / 1000) + 300};
   if (body !== undefined && body !== null) claim.b = await sha256B64url(body);
   const cap = await signCapability(ctx.relay.secret, claim);
-  const res = await fetch(`${ctx.relay.url}/s/${cap}`, {method, body, signal});
+  const res = await watched(ctx, url, fetch(`${ctx.relay.url}/s/${cap}`, {method, body, signal}));
   if (res.status === 403) {
     const said = (await res.clone().text().catch(() => '')).trim();
     if (said === 'bad signature') ctx.trouble = 'secret';
@@ -387,7 +392,8 @@ async function playerDomain(ctx, token) {
 async function cinemeta(ctx, type, id) {
   const base = String(id).split(':')[0];
   const kind = type === 'series' ? 'series' : 'movie';
-  const res = await fetch(`https://v3-cinemeta.strem.io/meta/${kind}/${encodeURIComponent(base)}.json`, {redirect: 'follow', headers: {'User-Agent': 'Pithos/1.1'}, signal: AbortSignal.timeout(Math.max(LEAST, timeLeft(ctx, WAIT)))});
+  const url = `https://v3-cinemeta.strem.io/meta/${kind}/${encodeURIComponent(base)}.json`;
+  const res = await watched(ctx, url, fetch(url, {redirect: 'follow', headers: {'User-Agent': 'Pithos/1.1'}, signal: AbortSignal.timeout(Math.max(LEAST, timeLeft(ctx, WAIT)))}));
   if (!res.ok) return null;
   const json = await res.json().catch(() => null), meta = json?.meta;
   if (!meta?.name) return null;
@@ -456,7 +462,7 @@ function formatSize(value) {
 }
 
 /* Each playable entry of one play answer with its URL and the format its list implies. */
-function entriesOf(playData) {
+export function entriesOf(playData) {
   const out = [];
   for (const [list, format] of [[playData?.streams, 'MP4'], [playData?.hls, 'HLS'], [playData?.dash, 'DASH']]) {
     for (const entry of Array.isArray(list) ? list : []) {
@@ -477,6 +483,9 @@ function candidateStreams(sources, {isSeries = false, season = 0, episode = 0} =
     const resolution = /(\d{3,4})/.exec(String(entry.resolutions ?? entry.resolution ?? entry.quality ?? ''))?.[1];
     const quality = resolution ? `${resolution}p` : '';
     const format = String(entry.format || fallbackFormat || 'MP4').toUpperCase();
+    // How the file plays: one file, an HLS playlist, or a DASH manifest. Kept off the stream Stremio sees.
+    let path = ''; try {path = new URL(url).pathname;} catch { /* not a URL */ }
+    const kind = format === 'DASH' || /\.mpd$/i.test(path) ? 'DASH' : format === 'HLS' || /\.m3u8?$/i.test(path) ? 'HLS' : 'FILE';
     const codec = String(entry.codecName ?? entry.codec ?? '').toUpperCase();
     const size = formatSize(entry.size);
     // The CDN refuses some players' own User-Agent (curl and ExoPlayer get 428, 25 Dec), so a browser's goes with every file.
@@ -489,7 +498,7 @@ function candidateStreams(sources, {isSeries = false, season = 0, episode = 0} =
     const title = bits.length ? bits.join(' · ') : (isSeries ? `S${season}E${episode}` : 'Film');
     // AIOStreams drops the description line when it also parses it as the filename, losing the size text; give it the exact byte count.
     const rawSize = Number(String(entry.size ?? '').trim()), videoSize = Number.isFinite(rawSize) && rawSize > 0 ? rawSize : undefined;
-    streams.push({name: 'Pithos', title, description: `MovieBox · ${title}`, url, request, ...(videoSize ? {videoSize} : {})});
+    streams.push({name: 'Pithos', title, description: `MovieBox · ${title}`, url, request, kind, ...(videoSize ? {videoSize} : {})});
   };
   for (const {data, referer} of sources) for (const [entry, url, format] of entriesOf(data)) add(entry, url, format, referer);
   const seen = new Set(), out = [];
@@ -504,18 +513,38 @@ function candidateStreams(sources, {isSeries = false, season = 0, episode = 0} =
   return out;
 }
 // Stremio applies proxyHeaders only to a stream marked notWebReady, which sends it through its streaming server.
-const directStream = ({request, videoSize, ...stream}) => ({...stream, behaviorHints: {notWebReady: true, proxyHeaders: {request}, ...(videoSize ? {videoSize} : {})}});
+const directStream = ({request, videoSize, kind, ...stream}) => ({...stream, behaviorHints: {notWebReady: true, proxyHeaders: {request}, ...(videoSize ? {videoSize} : {})}});
 export function streamsFromPlay(playData, opts = {}) {
   return candidateStreams([{data: playData, referer: CDN_REFERER}], opts).map(directStream);
 }
+/* Proteus relays HLS whole since 25 Dec 2026 (its commit cc1445e): it signs each playlist entry into its own link, and
+   takes /s/<link>/<name> so a player that picks a format by the extension sees one. An earlier Proteus answers 404 to
+   that path, so ask each Proteus once an hour, and only when there is HLS to send: a newer one calls the probe's
+   made-up link "malformed" (400). An earlier one gets the plain link, as before. */
+const namedRelays = new Map();
+async function relayTakesNames(ctx) {
+  const hit = namedRelays.get(ctx.relay.url);
+  if (hit && Date.now() - hit.at < DOMAIN_MS) return hit.named;
+  const ms = timeLeft(ctx, PROBE);
+  if (ms < LEAST) return false;
+  const res = await fetch(`${ctx.relay.url}/s/probe/stream.m3u8`, {signal: AbortSignal.timeout(ms)}).catch(() => null);
+  if (!res) return false;
+  const named = res.status === 400 && (await res.text().catch(() => '')).trim() === 'malformed';
+  keep(namedRelays, ctx.relay.url, {at: Date.now(), named});
+  return named;
+}
 async function streamsForConfig(ctx, base) {
   if (ctx.videoMode !== 'relay' || !ctx.relay) return base.map(directStream);
+  // Proteus can't relay DASH: its manifest builds segment addresses from templates Proteus can't sign one by one.
+  const relayable = base.filter(stream => stream.kind !== 'DASH');
+  const named = relayable.some(stream => stream.kind === 'HLS') && await relayTakesNames(ctx);
   // A day: past any watch session and a hub's six-hour failover copy, while a link that leaks stops working the next day.
   const exp = Math.floor(Date.now() / 1000) + 86400;
-  return Promise.all(base.map(async ({request, videoSize, ...stream}) => {
+  return Promise.all(relayable.map(async ({request, videoSize, kind, ...stream}) => {
     // The CDN rejects a request without a browser-like User-Agent. Sign one for the relay so the player's UA does not matter.
     const cap = await signCapability(ctx.relay.secret, {u: stream.url, m: ['GET', 'HEAD'], h: {...request, 'User-Agent': WEB_UA}, exp});
-    return {...stream, url: `${ctx.relay.url}/s/${cap}`, ...(videoSize ? {behaviorHints: {videoSize}} : {})};
+    const name = named && kind === 'HLS' ? '/stream.m3u8' : '';
+    return {...stream, url: `${ctx.relay.url}/s/${cap}${name}`, ...(videoSize ? {behaviorHints: {videoSize}} : {})};
   }));
 }
 
@@ -544,7 +573,7 @@ async function troubleStreams(ctx, why = '') {
   const said = TROUBLE[why || await troubleOf(ctx)];
   return [{name: 'Pithos', title: said, description: said, externalUrl: ctx.setupUrl}];
 }
-async function streamsFor(ctx, type, rawId, timings = []) {
+export async function streamsFor(ctx, type, rawId, timings = []) {
   const isSeries = type === 'series';
   const id = decodeURIComponent(rawId);
   if (!/^tt\d+(?::\d+:\d+)?$/i.test(id)) return [];
