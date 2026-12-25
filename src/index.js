@@ -21,6 +21,10 @@ const H5_BASE = 'https://h5-api.aoneroom.com/wefeed-h5api-bff';
 const SITE_HOST = 'moviebox01.com';
 const SITE_ORIGIN = `https://${SITE_HOST}`;
 const CDN_REFERER = 'https://moviebox01.com/';
+/* Since 24 Dec 2026 MovieBox's web API answers 403 "invalid request" to /detail and /subject/play unless the request
+   carries the header its own site sends: "h5sec" and a no-break space. That space must go out as the single byte 0xA0,
+   as fetch sends a header value (Latin-1); MovieBox refuses it as UTF-8 (C2 A0). */
+const SITE_GATE = 'h5sec\u00a0';
 const MOBILE_SECRET_B64 = '76iRl07s0xSN9jqmEWAt79EBJZulIQIsV64FZr2O';
 const MOBILE_UA = 'com.community.mbox.in/50020130 (Linux; U; Android 14; en_US; Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)';
 const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
@@ -187,6 +191,8 @@ async function relayFetch(ctx, url, {method = 'GET', headers: given, body, timeo
     if (said === 'bad signature') ctx.trouble = 'secret';
     else if (said === 'expired') ctx.trouble = 'clock';
   }
+  // A Proteus that refuses a header MovieBox now needs (SITE_GATE: a byte outside ASCII) predates sending it.
+  if (res.status === 400 && (await res.clone().text().catch(() => '')).trim() === 'bad header') ctx.trouble = 'update';
   return res;
 }
 export function hmacMd5B64(key, message) {
@@ -290,7 +296,7 @@ function webHeaders(token, referer) {
   const headers = {
     'User-Agent': WEB_UA, Accept: 'application/json',
     'X-Client-Info': JSON.stringify({timezone: 'Africa/Lagos'}), 'X-Request-Lang': 'en',
-    Referer: referer || `${SITE_ORIGIN}/`, Origin: SITE_ORIGIN,
+    Referer: referer || `${SITE_ORIGIN}/`, Origin: SITE_ORIGIN, 'x-fetc-url': SITE_GATE,
   };
   if (token) headers.Authorization = `Bearer ${token}`;
   return headers;
@@ -335,10 +341,19 @@ const stripTitle = (value) => String(value ?? '')
   .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 const tokens = (value) => new Set(stripTitle(value).split(' ').filter(word => word && !STOP.has(word) && !/^(?:s\d+|\d+)$/.test(word)));
 const numTokens = (value) => new Set((stripTitle(value).match(/\b\d+\b/g) ?? []));
+/* A title's page on the site, /detail/<slug>. MovieBox's search stopped naming it (detailUrl empty since 24 Dec), but the
+   site takes the subjectId in base 62, lowest digit first, as the slug: its own pages are "<title>-<that>". */
+const B62 = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const slugOf = (subjectId) => {
+  if (!/^\d{1,20}$/.test(String(subjectId ?? ''))) return '';
+  let rest = BigInt(subjectId), out = '';
+  for (; rest > 0n; rest /= 62n) out += B62[Number(rest % 62n)];
+  return out;
+};
 const detailPathOf = (item) => {
   const url = String(item?.detailUrl || item?.playUrl?.playUrl || '');
   const found = /(?:detail|movies)\/([^/?#]+)/.exec(url);
-  return found && found[1] && !/^(?:detail|movies)$/.test(found[1]) ? found[1] : '';
+  return found && found[1] && !/^(?:detail|movies)$/.test(found[1]) ? found[1] : slugOf(item?.subjectId);
 };
 
 export function pickCandidate(items, wantedTitle, wantedYear, isMovie) {
@@ -392,7 +407,8 @@ function candidateStreams(playData, {isSeries = false, season = 0, episode = 0} 
     const format = String(entry.format || fallbackFormat || 'MP4').toUpperCase();
     const codec = String(entry.codecName ?? entry.codec ?? '').toUpperCase();
     const size = formatSize(entry.size);
-    const request = {Referer: CDN_REFERER};
+    // The CDN refuses some players' own User-Agent (curl and ExoPlayer get 428, 25 Dec), so a browser's goes with the Referer.
+    const request = {Referer: CDN_REFERER, 'User-Agent': WEB_UA};
     const signKey = entry.signHeaderKey || entry.sign_header_key;
     const signValue = entry.signHeaderValue || entry.sign_header_value;
     if (entry.signCookie) request[signKey || 'Cookie'] = String(entry.signCookie);
@@ -437,9 +453,10 @@ async function streamsForConfig(ctx, playData, opts) {
 /* ---------- the addon flow ---------- */
 // One stream that says what went wrong and what to do. Selecting it opens this link's setup page, where Check Proteus lives.
 const TROUBLE = {
-  unreachable: 'Pithos can’t reach your Proteus. Start proteus on your home computer, then open this title again.',
+  unreachable: 'Pithos can’t reach your Proteus. Start proteus on its computer, then open this title again.',
   secret: 'Your Proteus turned Pithos’s secret away. Select this, paste the secret Proteus printed and make a new link.',
-  clock: 'Your Proteus saw Pithos’s request as expired. Set the clock right on your home computer.',
+  clock: 'Your Proteus saw Pithos’s request as expired. Set the clock right on its computer.',
+  update: 'Your Proteus can’t send what MovieBox now asks for. Update Proteus on its computer, then open this title again.',
   moviebox: 'MovieBox isn’t answering right now. Try this title again in a few minutes.',
   slow: 'MovieBox took too long to answer. Open this title again to retry.',
 };
@@ -496,18 +513,13 @@ async function streamsFor(ctx, type, rawId, timings = []) {
     }
   }
   if (!picked) return remember([]);
-  const detailPath = detailPathOf(picked);
-  if (!detailPath) return remember([]);
-  const [domain, detail] = await Promise.all([
-    domainTask,
-    timed('detail', () => webGet(ctx, `/detail?detailPath=${encodeURIComponent(detailPath)}`, {token}).catch(() => null)),
-  ]);
-  const detailToken = detail?.token || token, subject = detail?.json?.data?.subject || {};
-  const subjectId = String(subject.subjectId || picked.subjectId || '');
-  if (!subjectId) return remember([]);
+  // Play takes the search's subjectId and the page slug it derives, so no /detail call stands between search and play.
+  const subjectId = String(picked.subjectId ?? ''), detailPath = detailPathOf(picked);
+  if (!subjectId || !detailPath) return remember([]);
+  const domain = await domainTask;
   const referer = `${domain}/spa/videoPlayPage/movies/${detailPath}?id=${subjectId}&type=/movie/detail&detailSe=${isSeries ? season : 0}&detailEp=${isSeries ? episode : 0}&lang=en`;
   const qs = `subjectId=${encodeURIComponent(subjectId)}&se=${season}&ep=${episode}&detailPath=${encodeURIComponent(detailPath)}&host=${SITE_HOST}`;
-  const play = await timed('play', () => webGet(ctx, `/subject/play?${qs}`, {token: detailToken, referer}).catch(() => null));
+  const play = await timed('play', () => webGet(ctx, `/subject/play?${qs}`, {token, referer}).catch(() => null));
   if (play?.status !== 200 || !play.json) return troubleStreams(ctx);
   const streams = await timed('sign', () => streamsForConfig(ctx, play?.json?.data, {isSeries, season, episode}));
   return remember(streams);
@@ -542,11 +554,11 @@ function renderConfigure(env, {values = {}, message = '', status = 200, keepToke
   const html = pageHtml('Pithos', `
 <h1>Pithos</h1>
 <p>Watch MovieBox films and series in Stremio.</p>
-<p class="muted">Pithos finds each title on MovieBox through Proteus, a small relay you run at home, so MovieBox sees your own connection.</p>
+<p class="muted">Pithos finds each title on MovieBox through your Proteus, so MovieBox sees the connection of the machine it runs on.</p>
 ${result}${noKey}
 <form class="card" method="post" action="/configure" id="configure-form">
   <h2>Your Proteus</h2>
-  <p class="muted">Run <code>proteus</code> on a computer at home. It prints a URL and a secret: paste both here. <a href="https://github.com/miraclx/proteus">Get Proteus</a></p>
+  <p class="muted">Run <code>proteus</code> on any computer MovieBox answers. It prints a URL and a secret: paste both here. <a href="https://github.com/miraclx/proteus">Get Proteus</a></p>
   ${optional}${keepField}
   <label for="relay-url">Proteus URL</label>
   <input id="relay-url" name="relayUrl" type="url" inputmode="url" autocomplete="off" placeholder="https://proteus.abc123.opentunnel.xyz" value="${escapeHtml(relayUrl)}">
@@ -557,7 +569,7 @@ ${result}${noKey}
   <div id="relay-status" class="status" role="status" aria-live="polite"></div>
   <fieldset>
     <legend>How video plays</legend>
-    <label class="choice"><input type="radio" name="videoMode" value="relay"${mode === 'relay' ? ' checked' : ''}><span>Through your Proteus<small>Plays in every app. Video uses your home connection’s upload.</small></span></label>
+    <label class="choice"><input type="radio" name="videoMode" value="relay"${mode === 'relay' ? ' checked' : ''}><span>Through your Proteus<small>Plays in every app. Video goes through your Proteus machine’s upload.</small></span></label>
     <label class="choice"><input type="radio" name="videoMode" value="direct"${mode === 'direct' ? ' checked' : ''}><span>Straight from MovieBox<small>Spares your upload. Plays in apps that send the Referer header MovieBox’s CDN asks for, such as Odin.</small></span></label>
   </fieldset>
   <div class="actions"><button class="primary" type="submit">Make my install link</button></div>
@@ -620,6 +632,7 @@ async function configureTest(request, env) {
     const said = (await res.text().catch(() => '')).trim().slice(0, 40);
     if (res.status === 403 && said === 'bad signature') return json(400, {ok: false, error: 'Proteus turned this secret away. Copy it again from ~/.config/proteus/secret on that computer.'});
     if (res.status === 403 && said === 'expired') return json(400, {ok: false, error: 'Proteus saw the check as expired. Set the clock right on that computer.'});
+    if (res.status === 400 && said === 'bad header') return json(400, {ok: false, error: 'This Proteus can’t send what MovieBox now asks for. Update Proteus on that computer.'});
     if ((res.status === 502 && said === 'target unreachable') || (res.status === 504 && said === 'target timed out')) return json(502, {ok: false, error: 'Proteus took the secret, but could not reach MovieBox from that computer.'});
     if (!res.ok) return json(502, {ok: false, error: `Proteus took the secret, and MovieBox answered ${res.status}.`});
     return json(200, {ok: true, message: 'Proteus is ready: it took the secret and reached MovieBox.'});

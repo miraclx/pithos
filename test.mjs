@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+const BROWSER = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
 import {createHash, createHmac} from 'node:crypto';
 import worker, {cleanConfig, cleanRelayUrl, hmacMd5B64, md5Hex, openConfig, pickCandidate, sealConfig, signCapability, streamsFromPlay} from './src/index.js';
 
@@ -15,6 +16,7 @@ assert.equal(pickCandidate(items, 'Jagun Jagun 2 (War of Warriors)', '2026', tru
 assert.equal(pickCandidate(items, 'Jagun Jagun', '2023', true).subjectId, '1');
 assert.equal(pickCandidate(items, 'Elf', '2003', true), null);
 assert.equal(pickCandidate([{subjectType: 1, title: 'Jagun Jagun 2', detailUrl: 'x'}], 'Jagun Jagun', '2023', true), null, 'a number conflict is another work');
+assert.equal(pickCandidate([{subjectType: 1, title: 'Elf', releaseDate: '2003-11-07', subjectId: '5818215316253462312', detailUrl: ''}], 'Elf', '2003', true)?.subjectId, '5818215316253462312', 'a result without detailUrl still plays by its subjectId');
 
 const streams = streamsFromPlay({
   streams: [
@@ -28,9 +30,9 @@ const streams = streamsFromPlay({
 assert.equal(streams.length, 2);
 assert.equal(streams[0].title, '1080p · MP4 · H264 · 2.22 GB');
 assert.equal(streams[0].url, 'https://cdn.test/a.mp4');
-assert.deepEqual(streams[0].behaviorHints.proxyHeaders.request, {Referer: 'https://moviebox01.com/'});
+assert.deepEqual(streams[0].behaviorHints.proxyHeaders.request, {Referer: 'https://moviebox01.com/', 'User-Agent': BROWSER});
 assert.equal(streams[0].behaviorHints.videoSize, 2384185439);
-assert.deepEqual(streams[1].behaviorHints.proxyHeaders.request, {Referer: 'https://moviebox01.com/', Cookie: 'x=1'});
+assert.deepEqual(streams[1].behaviorHints.proxyHeaders.request, {Referer: 'https://moviebox01.com/', 'User-Agent': BROWSER, Cookie: 'x=1'});
 assert.equal(streams[0].behaviorHints.notWebReady, true, 'Stremio applies proxyHeaders only to notWebReady streams');
 
 // Mock MovieBox end to end: manifest, stream call, headers, and required Referer.
@@ -41,9 +43,8 @@ globalThis.fetch = async (url, init = {}) => {
   const json = (data, extra = {}) => new Response(JSON.stringify(data), {status: 200, headers: {'content-type': 'application/json', ...extra}});
   if (href.includes('/meta/movie/tt99999999.json')) return json({meta: {name: 'Mock Film', releaseInfo: '2026'}});
   if (href.includes('apig.inmoviebox.com')) return json({}, {'x-user': JSON.stringify({token: 'tok-1'})});
-  if (href.includes('/subject-api/search/v2')) return json({data: {results: [{subjects: [{subjectType: 1, title: 'Mock Film', releaseDate: '2026-02-01', subjectId: '42', detailUrl: 'https://movie-box.co/detail/mock-film-abc123'}]}]}});
+  if (href.includes('/subject-api/search/v2')) return json({data: {results: [{subjects: [{subjectType: 1, title: 'Mock Film', releaseDate: '2026-02-01', subjectId: '5818215316253462312', detailUrl: '', playUrl: {playUrl: '', urlType: 'PLAY_URL_WEB'}}]}]}});
   if (href.includes('/media-player/get-domain')) return json({data: 'https://moviebox.ph'});
-  if (href.includes('/detail?detailPath=mock-film-abc123')) return json({data: {subject: {subjectId: '42', title: 'Mock Film'}}}, {'x-user': JSON.stringify({token: 'tok-2'})});
   if (href.includes('/subject/play')) return json({data: {streams: [{url: 'https://cdn.test/mock.mp4', resolutions: '1080', format: 'MP4', size: '1000000000', duration: 6000, codecName: 'h264'}]}});
   throw new Error('unexpected fetch ' + href);
 };
@@ -62,19 +63,22 @@ try {
   res = await worker.fetch(new Request(`https://pithos.test/c/${directToken}/stream/movie/tt99999999.json`), testEnv);
   assert.equal(res.status, 200);
   const timing = res.headers.get('server-timing') ?? '';
-  for (const stage of ['cache;', 'cinemeta;', 'token;', 'search;', 'domain;', 'detail;', 'play;', 'sign;', 'total;']) assert.ok(timing.includes(stage), `${stage} in ${timing}`);
+  for (const stage of ['cache;', 'cinemeta;', 'token;', 'search;', 'domain;', 'play;', 'sign;', 'total;']) assert.ok(timing.includes(stage), `${stage} in ${timing}`);
   const body = await res.json();
   assert.equal(body.streams.length, 1);
   assert.equal(body.streams[0].url, 'https://cdn.test/mock.mp4');
-  assert.deepEqual(body.streams[0].behaviorHints.proxyHeaders.request, {Referer: 'https://moviebox01.com/'});
+  assert.deepEqual(body.streams[0].behaviorHints.proxyHeaders.request, {Referer: 'https://moviebox01.com/', 'User-Agent': BROWSER});
   const search = calls.find(call => call.href.includes('/subject-api/search/v2'));
   assert.equal(search.headers.get('authorization'), 'Bearer tok-1');
   assert.match(search.headers.get('x-tr-signature'), /^\d+\|2\|[A-Za-z0-9+/]+=*$/);
   assert.ok(search.body.toLowerCase().includes('mock film'));
   const play = calls.find(call => call.href.includes('/subject/play'));
-  assert.equal(play.headers.get('authorization'), 'Bearer tok-2');
-  assert.ok(play.headers.get('referer').startsWith('https://moviebox.ph/spa/videoPlayPage/movies/mock-film-abc123'));
-  assert.ok(play.href.includes('se=0&ep=0'));
+  assert.equal(play.headers.get('authorization'), 'Bearer tok-1');
+  // The search no longer names the page; its slug is the subjectId in base 62, lowest digit first (checked live: elf-4eQykofuNV6).
+  assert.ok(play.headers.get('referer').startsWith('https://moviebox.ph/spa/videoPlayPage/movies/4eQykofuNV6?id=5818215316253462312'));
+  assert.ok(play.href.includes('subjectId=5818215316253462312&se=0&ep=0&detailPath=4eQykofuNV6'));
+  assert.equal(play.headers.get('x-fetc-url'), 'h5sec\u00a0', 'the header MovieBox’s site sends, ending in a no-break space');
+  assert.ok(!calls.some(call => call.href.includes('/detail?')), 'no /detail call between search and play');
   res = await worker.fetch(new Request(`https://pithos.test/c/${directToken}/stream/movie/not-an-id.json`), testEnv);
   assert.deepEqual(await res.json(), {streams: []});
   res = await worker.fetch(new Request('https://pithos.test/healthz'));
@@ -141,9 +145,8 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
     const target = (at, headers, body) => {
       if (at.includes('/meta/movie/tt99999999.json')) return reply({meta: {name: 'Mock Film', releaseInfo: '2026'}});
       if (at.includes('apig.inmoviebox.com')) return reply({}, {'x-user': JSON.stringify({token: 'tok-1'})});
-      if (at.includes('/subject-api/search/v2')) return reply({data: {results: [{subjects: [{subjectType: 1, title: 'Mock Film', releaseDate: '2026-02-01', subjectId: '42', detailUrl: 'https://movie-box.co/detail/mock-film-abc123'}]}]}});
+      if (at.includes('/subject-api/search/v2')) return reply({data: {results: [{subjects: [{subjectType: 1, title: 'Mock Film', releaseDate: '2026-02-01', subjectId: '5818215316253462312', detailUrl: '', playUrl: {playUrl: '', urlType: 'PLAY_URL_WEB'}}]}]}});
       if (at.includes('/media-player/get-domain')) return reply({data: 'https://moviebox.ph'});
-      if (at.includes('/detail?detailPath=mock-film-abc123')) return reply({data: {subject: {subjectId: '42', title: 'Mock Film'}}}, {'x-user': JSON.stringify({token: 'tok-2'})});
       if (at.includes('/subject/play')) return reply({data: {streams: [{url: 'https://cdn.test/mock.mp4', resolutions: '1080', format: 'MP4', size: '1000000000', duration: 6000, codecName: 'h264'}]}});
       throw new Error('unexpected target fetch ' + at);
     };
@@ -192,15 +195,15 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
     const searchClaim = relayed.find(one => one.claim.m === 'POST');
     assert.equal(searchClaim.claim.b, createHash('sha256').update(searchClaim.body).digest('base64url'), 'a POST lookup signs its body');
     assert.ok(relayed.filter(one => one.claim.m === 'GET').every(one => one.claim.b === undefined), 'a GET lookup has no body to sign');
-    assert.ok(relayed.some(one => one.claim.u.includes('/subject/play') && one.headers.authorization === 'Bearer tok-2' && one.headers.referer.startsWith('https://moviebox.ph/spa/videoPlayPage/')));
+    assert.ok(relayed.some(one => one.claim.u.includes('/subject/play') && one.headers.authorization === 'Bearer tok-1' && one.headers.referer.startsWith('https://moviebox.ph/spa/videoPlayPage/') && one.headers['x-fetc-url'] === 'h5sec\u00a0'));
     assert.ok(!mockCalls.some(one => one.href.startsWith('https://apig.inmoviebox.com') || one.href.includes('/subject/play')), 'lookup never goes direct with a relay');
     // Direct video with relayed lookup: headers hint stays, lookup still uses the relay; the same token works after changing mode only through a new token.
     const directToken = await sealConfig(configEnv, {...config, videoMode: 'direct'});
     res = await worker.fetch(new Request(`https://pithos.test/c/${directToken}/stream/movie/tt99999999.json`), configEnv);
     streams = (await res.json()).streams;
     assert.equal(streams[0].url, 'https://cdn.test/mock.mp4');
-    assert.deepEqual(streams[0].behaviorHints.proxyHeaders.request, {Referer: 'https://moviebox01.com/'});
-    assert.ok(relayed.some(one => one.claim.u.includes('/detail?detailPath=')), 'lookup still relayed in direct video mode');
+    assert.deepEqual(streams[0].behaviorHints.proxyHeaders.request, {Referer: 'https://moviebox01.com/', 'User-Agent': BROWSER});
+    assert.equal(relayed.filter(one => one.claim.u.includes('/subject/play')).length, 2, 'lookup still relayed in direct video mode');
     // Bad tokens and missing config key.
     assert.equal((await worker.fetch(new Request('https://pithos.test/c/not-a-token/manifest.json'), configEnv)).status, 404);
     assert.equal((await worker.fetch(new Request('https://pithos.test/c/not-a-token/stream/movie/tt99999999.json'), configEnv)).status, 404);
@@ -237,9 +240,8 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
     const json = (data, extra = {}) => new Response(JSON.stringify(data), {status: 200, headers: {'content-type': 'application/json', ...extra}});
     if (href.includes('/meta/movie/tt66666666.json')) return json({meta: {name: 'Flaky Film', releaseInfo: '2026'}});
     if (href.includes('apig.inmoviebox.com')) return json({}, {'x-user': JSON.stringify({token: 'tok-flaky'})});
-    if (href.includes('/subject-api/search/v2')) {searches++; return failing ? new Response('busy', {status: 503}) : json({data: {results: [{subjects: [{subjectType: 1, title: 'Flaky Film', releaseDate: '2026-01-01', subjectId: '7', detailUrl: 'https://movie-box.co/detail/flaky-film-abc'}]}]}});}
+    if (href.includes('/subject-api/search/v2')) {searches++; return failing ? new Response('busy', {status: 503}) : json({data: {results: [{subjects: [{subjectType: 1, title: 'Flaky Film', releaseDate: '2026-01-01', subjectId: '7', detailUrl: ''}]}]}});}
     if (href.includes('/media-player/get-domain')) return json({data: 'https://moviebox.ph'});
-    if (href.includes('/detail?detailPath=flaky-film-abc')) return json({data: {subject: {subjectId: '7'}}});
     if (href.includes('/subject/play')) return json({data: {streams: [{url: 'https://cdn.test/flaky.mp4', resolutions: '720', size: '1000', duration: 6000}]}});
     throw new Error('unexpected fetch ' + href);
   };
@@ -271,6 +273,13 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
       const [body, sig] = href.slice('https://home.test/s/'.length).split('.');
       if (createHmac('sha256', 'home-secret').update(body).digest('base64url') !== sig) return new Response('bad signature', {status: 403});
       if (mode === 'moviebox') return new Response('target unreachable', {status: 502});
+      if (mode === 'old') {
+        // Proteus 0.1.0 parses signed header values as visible ASCII only, so it refuses the gate header's no-break space.
+        const claim = JSON.parse(Buffer.from(body, 'base64url').toString());
+        if (Object.values(claim.h ?? {}).some(value => /[^\t\x20-\x7e]/.test(value))) return new Response('bad header', {status: 400});
+        if (claim.u.includes('/subject-api/search/v2')) return new Response(JSON.stringify({data: {results: [{subjects: [{subjectType: 1, title: 'Some Film', releaseDate: '2026-01-01', subjectId: '9', detailUrl: ''}]}]}}));
+        return new Response('{}', {headers: {'x-user': JSON.stringify({token: 'tok-old'})}});
+      }
       if (mode === 'slow') {jump += 20000; return new Response('busy', {status: 503});}
     }
     throw new Error('unexpected fetch ' + href);
@@ -289,6 +298,10 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
     assert.match(await troubleFor('wrong-secret'), /turned Pithos’s secret away/);
     mode = 'moviebox';
     assert.match(await troubleFor('home-secret'), /MovieBox isn’t answering/);
+    mode = 'old';
+    assert.match(await troubleFor('home-secret'), /Update Proteus/);
+    const checked = await (await worker.fetch(new Request('https://pithos.test/configure/test', {method: 'POST', body: JSON.stringify({relayUrl: 'https://home.test', relaySecret: 'home-secret'})}), env)).json();
+    assert.match(checked.error, /Update Proteus/, 'Check Proteus names an outdated Proteus');
     mode = 'slow'; signed = 0;
     assert.match(await troubleFor('home-secret'), /took too long/);
     assert.equal(signed, 1, 'the budget cuts the retries short');

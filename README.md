@@ -1,48 +1,48 @@
 # Pithos
 
-Watch MovieBox films and series in Stremio. Open a title and Pithos lists its MovieBox streams beside the rest:
+Watch MovieBox films and series in Stremio. Open a title and Pithos lists its MovieBox streams, one per quality,
+beside the rest.
 
+## Where the video goes
+
+When you open a title, Pithos on Cloudflare asks MovieBox, through your Proteus, which files it has. That small lookup
+is all Cloudflare handles; video never passes through it. You pick the video’s path when you make your install link.
+
+**Through your Proteus** plays in every app, Stremio included:
+
+```mermaid
+flowchart LR
+  player[Your player] --> proteus[Proteus] --> cdn[MovieBox CDN]
 ```
-Pithos   MovieBox · 1080p · MP4 · H264 · 2.22 GB
-Pithos   MovieBox · 720p · MP4 · 477 MB
+
+The machine running Proteus downloads each video and sends it back up to you. When you watch somewhere else, its
+upload speed sets the quality you can play.
+
+**Straight from MovieBox** keeps that machine’s connection free. It plays in apps that send the Referer header
+MovieBox asks for, such as Odin:
+
+```mermaid
+flowchart LR
+  player[Odin] -- Referer --> cdn[MovieBox CDN]
 ```
 
-MovieBox turns away requests from Cloudflare, where Pithos runs, so Pithos looks titles up through
-[Proteus](https://github.com/miraclx/proteus) on a computer at your home. MovieBox sees your own connection.
+## Install it
 
-## Install it in Stremio
-
-Start Proteus at home:
+Pithos finds each title through [Proteus](https://github.com/miraclx/proteus), so start there. Put Proteus on any
+machine MovieBox answers:
 
     cargo install --git https://github.com/miraclx/proteus
     proteus
 
-It prints a URL and a secret:
+It prints a URL and a secret. Open [pithos.miraclx.workers.dev/configure](https://pithos.miraclx.workers.dev/configure):
 
-```
-your secret   Xq3vN8kTz0bW5mJr2Lc7Hy9Pd4Fs6Ag1Ue_Ko-iRwM8   (saved to ~/.config/proteus/secret)
-your url      https://proteus.k3v9q2m7xh4d.opentunnel.xyz
-```
+<img alt="The Pithos setup page: Proteus URL and secret, Check Proteus, how video plays, and Make my install link" src="docs/configure.png" width="420">
 
-Then make your install link:
+Paste both, and press **Check Proteus**. It answers `Proteus is ready: it took the secret and reached MovieBox.`
+Pick how video plays, press **Make my install link**, then **Install in Stremio**.
 
-1. Open [pithos.miraclx.workers.dev/configure](https://pithos.miraclx.workers.dev/configure).
-2. Paste the URL and the secret, and press **Check Proteus**. It answers
-   `Proteus is ready: it took the secret and reached MovieBox.`
-3. Pick how video plays (next section) and press **Make my install link**.
-4. Press **Install in Stremio**.
-
-Keep the link to yourself. It carries your Proteus details, encrypted, and anyone holding it can play MovieBox
-through your Proteus. To change something later, open **Configure** on Pithos in Stremio.
-
-## Pick how video plays
-
-- **Through your Proteus.** Plays in every app, Stremio included. The video comes from your home connection, so a
-  2 GB film sends 2 GB up your line.
-- **Straight from MovieBox.** Your app fetches the video from MovieBox itself and your upload stays free. It plays
-  in apps that send the Referer header MovieBox asks for, such as Odin.
-
-Lookups go through your Proteus either way.
+The link carries your Proteus details, encrypted, and anyone holding it can play through your Proteus, so keep it to
+yourself. To change something later, open **Configure** on Pithos in Stremio.
 
 ## Run your own Pithos
 
