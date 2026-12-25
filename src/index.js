@@ -29,12 +29,23 @@ const MOBILE_SECRET_B64 = '76iRl07s0xSN9jqmEWAt79EBJZulIQIsV64FZr2O';
 const MOBILE_UA = 'com.community.mbox.in/50020130 (Linux; U; Android 14; en_US; Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)';
 const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
 const PACKAGE = {package_name: 'com.community.mbox.in', version_name: '4.0.03.0920.03', version_code: 50020130};
+/* Since 25 Dec 2026 (between 02:25 and 11:00 UTC) the phone app's play-info and the website's /subject/play answer
+   every title with one 23-second stand-in clip (/other/2026/10/10/80da5272….mp4). The TV app's API still lists the
+   real files (360p and 480p H.264 when checked), as hxreborn/morphe-patches found on 24 Dec (TvFiles). It takes the
+   phone app's signature with a TV app identity and an anonymous visitor token. */
+const TV_HOST = 'https://tv.aoneroom.com';
+const TV_PACKAGE = {package_name: 'com.community.mbox.tv', version_code: 50040023};
+const TV_UA = 'Dalvik/2.1.0 (Linux; U; Android 11; BRAVIA 4K VH2 Build/RP1A.200720.011)';
+/* MovieBox's stand-ins: anything under two minutes, its /other/ notice files, and the clips other clients list. */
+const STAND_IN = /aoneroom\.com\/other\/|\/notice\.mp4|80da52722ee7de7a4303290af6783424|b164fbfb4347792950bdfbfb563d39d9|9a0461bc39da389663bf3dbb17091d3f|1c7de0bd3393702d9191801f15f88f8d/i;
+const isStandIn = (entry, url) => STAND_IN.test(url) || (Number(entry.duration) > 0 && Number(entry.duration) < 120);
+const TOKEN_MS = 10 * 60 * 1000, DOMAIN_MS = 60 * 60 * 1000;
 const WAIT = 7000;
 // The whole stream request, error stream included, answers inside 15 s, a common addon timeout in Stremio
 // clients and aggregators: 12 s of lookups, then up to 2 s to ask Proteus what went wrong.
 const BUDGET = 12000, PROBE = 2000, LEAST = 300;
 const CACHE_MS = 5 * 60 * 1000, CACHE_MOST = 200;
-/* Map.set with a size bound: every cache is keyed per install link, and anyone can make links. */
+/* Map.set with a size bound: the stream cache is keyed per install link, and anyone can make links. */
 const keep = (map, key, value) => {
   if (!map.has(key) && map.size >= CACHE_MOST) map.delete(map.keys().next().value);
   map.set(key, value);
@@ -207,7 +218,33 @@ const SECRET = b64ToBytes(MOBILE_SECRET_B64);
 /* ---------- MovieBox mobile API ---------- */
 let deviceId = '';
 const device = () => deviceId ||= Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
-const tokenCache = new Map(), playerDomainCache = new Map(), streamCache = new Map();
+let adId = '';
+const gaid = () => adId ||= crypto.randomUUID();
+const streamCache = new Map();
+/* Anonymous MovieBox values every install link can share (visitor tokens, the player domain): this isolate's Map first,
+   then Cloudflare's cache for the colo, so a fresh isolate or another person's link skips the login (25 Dec 2026). Node
+   has no caches, so there the Map alone serves. Never per-person data: relay secrets and signed links stay out. */
+const SHARED_URL = 'https://shared.pithos/moviebox/', sharedMap = new Map();
+const sharedCache = () => globalThis.caches?.default ?? null;
+async function sharedGet(name) {
+  const hit = sharedMap.get(name);
+  if (hit && hit.until > Date.now()) return hit.value;
+  const res = await sharedCache()?.match(SHARED_URL + name).catch(() => null);
+  const got = res ? await res.json().catch(() => null) : null;
+  if (!got?.value || !(got.until > Date.now())) return null;
+  sharedMap.set(name, got);
+  return got.value;
+}
+async function sharedPut(name, value, ms) {
+  const entry = {value, until: Date.now() + ms};
+  sharedMap.set(name, entry);
+  await sharedCache()?.put(SHARED_URL + name, new Response(JSON.stringify(entry), {headers: {'content-type': 'application/json', 'cache-control': `max-age=${Math.ceil(ms / 1000)}`}})).catch(() => {});
+  return value;
+}
+async function sharedDrop(name) {
+  sharedMap.delete(name);
+  await sharedCache()?.delete(SHARED_URL + name).catch(() => {});
+}
 
 function canonical(method, accept, contentType, path, pairs, body, ts) {
   const sorted = pairs.slice().sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
@@ -215,22 +252,24 @@ function canonical(method, accept, contentType, path, pairs, body, ts) {
   return [method.toUpperCase(), accept, contentType, body === null ? '' : String(enc(body).length), String(ts), body === null ? '' : md5Hex(body), query ? `${path}?${query}` : path].join('\n');
 }
 
-async function mobileRequest(ctx, host, path, {method = 'GET', params = null, body = null, token = null, timeout = WAIT} = {}) {
+// tv: sign as MovieBox's TV app does (plain JSON type, its own short client info, no client status).
+async function mobileRequest(ctx, host, path, {method = 'GET', params = null, body = null, token = null, timeout = WAIT, tv = false} = {}) {
   const pairs = Object.entries(params ?? {}).filter(([, value]) => value !== undefined && value !== null).map(([key, value]) => [key, String(value)]);
   const query = pairs.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
   const url = `${host}${path}${query ? `?${query}` : ''}`;
   const bodyText = body === null ? null : JSON.stringify(body);
-  const accept = 'application/json', contentType = bodyText === null ? 'application/json' : 'application/json; charset=utf-8';
+  const accept = 'application/json', contentType = bodyText === null || tv ? 'application/json' : 'application/json; charset=utf-8';
   const ts = Date.now();
   const signature = `${ts}|2|${hmacMd5B64(SECRET, canonical(method, accept, contentType, path, pairs, bodyText, ts))}`;
-  const info = {...PACKAGE, os: 'android', os_version: '14', device_id: device(), install_store: 'official', brand: 'google', model: 'Pixel 8', system_language: 'en', net: 'NETWORK_WIFI', region: 'NG', timezone: 'Africa/Lagos', sp_code: ''};
+  const info = tv ? {device_id: device(), os_version: '11', gaid: gaid(), ...TV_PACKAGE}
+    : {...PACKAGE, os: 'android', os_version: '14', device_id: device(), install_store: 'official', brand: 'google', model: 'Pixel 8', system_language: 'en', net: 'NETWORK_WIFI', region: 'NG', timezone: 'Africa/Lagos', sp_code: ''};
   const headers = {
     Accept: accept, 'Content-Type': contentType,
     'x-client-token': `${ts},${md5Hex(String(ts).split('').reverse().join(''))}`,
     'x-tr-signature': signature,
-    'User-Agent': MOBILE_UA,
+    'User-Agent': tv ? TV_UA : MOBILE_UA,
     'x-client-info': JSON.stringify(info),
-    'x-client-status': '0',
+    ...(tv ? {} : {'x-client-status': '0'}),
   };
   if (token) headers.Authorization = `Bearer ${token}`;
   const res = await relayFetch(ctx, url, {method, headers, body: bodyText ?? undefined, timeout});
@@ -246,15 +285,16 @@ const TOKEN_WAYS = [
   [TOKEN_HOST, TOKEN_PATH, {tabId: 0, categoryType: '4516404531735022304', page: 1, perPage: 1}],
   ...MOBILE_HOSTS.map(host => [host, '/wefeed-mobile-bff/tab-operating', {page: 1, tabId: 0, version: ''}]),
 ];
+// force: MovieBox refused the shared token, so drop it for every link and mint another.
 async function mobileToken(ctx, force = false) {
-  const cached = tokenCache.get(ctx.cacheKey);
-  if (!force && cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.token;
+  if (force) await sharedDrop('mobile-token');
+  else {const cached = await sharedGet('mobile-token'); if (cached) return cached;}
   for (const [host, path, params] of TOKEN_WAYS) {
     if (timeLeft(ctx, WAIT) < LEAST) {ctx.late = true; break;}
     const got = await mobileRequest(ctx, host, path, {params}).catch(() => null);
-    if (got?.token) return keep(tokenCache, ctx.cacheKey, {token: got.token, at: Date.now()}).token;
+    if (got?.token) return sharedPut('mobile-token', got.token, TOKEN_MS);
   }
-  return cached?.token ?? null;
+  return null;
 }
 
 async function mobileApi(ctx, path, options = {}) {
@@ -291,6 +331,28 @@ export async function searchMovieBox(ctx, keyword) {
   return out.filter(item => item && typeof item === 'object');
 }
 
+/* ---------- MovieBox TV API ---------- */
+async function tvToken(ctx, force = false) {
+  if (force) await sharedDrop('tv-token');
+  else {const cached = await sharedGet('tv-token'); if (cached) return cached;}
+  const got = await mobileRequest(ctx, TV_HOST, '/wefeed-tv-bff/user/visitor-login', {method: 'POST', body: {}, tv: true, timeout: 5000});
+  const token = got.status === 200 ? got.json?.data?.token : null;
+  return typeof token === 'string' && token ? sharedPut('tv-token', token, TOKEN_MS) : null;
+}
+/* The TV app's files for one title or episode as play data, or null when the call failed. Several qualities can name one
+   file (Elf's 480p to 2160p were the same 480p file on 25 Dec), so each file keeps its lowest label. */
+async function tvPlay(ctx, subjectId, season, episode, token) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const got = await mobileRequest(ctx, TV_HOST, '/wefeed-tv-bff/subject/play-info/v2', {params: {subjectId, se: season, ep: episode}, token, tv: true});
+    if ((got.status === 401 || got.status === 407 || got.status === 441) && attempt === 0) {token = await tvToken(ctx, true).catch(() => null); continue;}
+    if (got.status !== 200 || !got.json) return null;
+    const height = (file) => Number(/(\d{3,4})/.exec(String(file?.resolution ?? ''))?.[1] ?? 0);
+    const files = Array.isArray(got.json.data?.resources) ? got.json.data.resources.slice().sort((a, b) => height(a) - height(b)) : [];
+    return {streams: files.map(file => ({...file, format: 'MP4'}))};
+  }
+  return null;
+}
+
 /* ---------- MovieBox web BFF ---------- */
 function webHeaders(token, referer) {
   const headers = {
@@ -312,12 +374,12 @@ async function webGet(ctx, path, {token = null, referer = null, timeout = WAIT} 
 }
 
 async function playerDomain(ctx, token) {
-  const cached = playerDomainCache.get(ctx.cacheKey);
-  if (cached && Date.now() - cached.at < 60 * 60 * 1000) return cached.domain;
+  const cached = await sharedGet('player-domain');
+  if (cached) return cached;
   try {
     const got = await webGet(ctx, '/media-player/get-domain', {token, timeout: 5000});
     const data = got.json?.data, domain = typeof data === 'string' && /^https?:\/\//.test(data) ? data.replace(/\/+$/, '') : null;
-    if (domain) return keep(playerDomainCache, ctx.cacheKey, {domain, at: Date.now()}).domain;
+    if (domain) return sharedPut('player-domain', domain, DOMAIN_MS);
   } catch { /* fall through */ }
   return SITE_ORIGIN;
 }
@@ -393,22 +455,32 @@ function formatSize(value) {
   return `${Math.max(1, Math.round(n / 1024 ** 2))} MB`;
 }
 
-function candidateStreams(playData, {isSeries = false, season = 0, episode = 0} = {}) {
+/* Each playable entry of one play answer with its URL and the format its list implies. */
+function entriesOf(playData) {
+  const out = [];
+  for (const [list, format] of [[playData?.streams, 'MP4'], [playData?.hls, 'HLS'], [playData?.dash, 'DASH']]) {
+    for (const entry of Array.isArray(list) ? list : []) {
+      if (!entry || typeof entry !== 'object' || entry.vipLocked) continue;
+      const url = entry.url || entry.playUrl || entry.resourceLink || entry.streamUrl;
+      if (typeof url === 'string' && /^https?:\/\//i.test(url)) out.push([entry, url, format]);
+    }
+  }
+  return out;
+}
+const standIns = (playData) => entriesOf(playData).filter(([entry, url]) => isStandIn(entry, url)).length;
+/* Streams from play answers, each {data, referer}: the website's CDN wants its Referer, while the TV app's CDN answers
+   429 to that Referer (25 Dec) and is sent none. */
+function candidateStreams(sources, {isSeries = false, season = 0, episode = 0} = {}) {
   const streams = [];
-  const add = (entry, fallbackFormat = '') => {
-    if (!entry || typeof entry !== 'object') return;
-    if (entry.vipLocked) return;
-    const url = entry.url || entry.playUrl || entry.resourceLink || entry.streamUrl;
-    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return;
-    const duration = Number(entry.duration);
-    if (Number.isFinite(duration) && duration > 0 && duration < 120) return;
+  const add = (entry, url, fallbackFormat, referer) => {
+    if (isStandIn(entry, url)) return;
     const resolution = /(\d{3,4})/.exec(String(entry.resolutions ?? entry.resolution ?? entry.quality ?? ''))?.[1];
     const quality = resolution ? `${resolution}p` : '';
     const format = String(entry.format || fallbackFormat || 'MP4').toUpperCase();
     const codec = String(entry.codecName ?? entry.codec ?? '').toUpperCase();
     const size = formatSize(entry.size);
-    // The CDN refuses some players' own User-Agent (curl and ExoPlayer get 428, 25 Dec), so a browser's goes with the Referer.
-    const request = {Referer: CDN_REFERER, 'User-Agent': WEB_UA};
+    // The CDN refuses some players' own User-Agent (curl and ExoPlayer get 428, 25 Dec), so a browser's goes with every file.
+    const request = referer ? {Referer: referer, 'User-Agent': WEB_UA} : {'User-Agent': WEB_UA};
     const signKey = entry.signHeaderKey || entry.sign_header_key;
     const signValue = entry.signHeaderValue || entry.sign_header_value;
     if (entry.signCookie) request[signKey || 'Cookie'] = String(entry.signCookie);
@@ -419,9 +491,7 @@ function candidateStreams(playData, {isSeries = false, season = 0, episode = 0} 
     const rawSize = Number(String(entry.size ?? '').trim()), videoSize = Number.isFinite(rawSize) && rawSize > 0 ? rawSize : undefined;
     streams.push({name: 'Pithos', title, description: `MovieBox · ${title}`, url, request, ...(videoSize ? {videoSize} : {})});
   };
-  for (const item of Array.isArray(playData?.streams) ? playData.streams : []) add(item, 'MP4');
-  for (const item of Array.isArray(playData?.hls) ? playData.hls : []) add(item, 'HLS');
-  for (const item of Array.isArray(playData?.dash) ? playData.dash : []) add(item, 'DASH');
+  for (const {data, referer} of sources) for (const [entry, url, format] of entriesOf(data)) add(entry, url, format, referer);
   const seen = new Set(), out = [];
   for (const stream of streams) {
     let key;
@@ -436,10 +506,9 @@ function candidateStreams(playData, {isSeries = false, season = 0, episode = 0} 
 // Stremio applies proxyHeaders only to a stream marked notWebReady, which sends it through its streaming server.
 const directStream = ({request, videoSize, ...stream}) => ({...stream, behaviorHints: {notWebReady: true, proxyHeaders: {request}, ...(videoSize ? {videoSize} : {})}});
 export function streamsFromPlay(playData, opts = {}) {
-  return candidateStreams(playData, opts).map(directStream);
+  return candidateStreams([{data: playData, referer: CDN_REFERER}], opts).map(directStream);
 }
-async function streamsForConfig(ctx, playData, opts) {
-  const base = candidateStreams(playData, opts);
+async function streamsForConfig(ctx, base) {
   if (ctx.videoMode !== 'relay' || !ctx.relay) return base.map(directStream);
   // A day: past any watch session and a hub's six-hour failover copy, while a link that leaks stops working the next day.
   const exp = Math.floor(Date.now() / 1000) + 86400;
@@ -459,6 +528,7 @@ const TROUBLE = {
   update: 'Your Proteus can’t send what MovieBox now asks for. Update Proteus on its computer, then open this title again.',
   moviebox: 'MovieBox isn’t answering right now. Try this title again in a few minutes.',
   slow: 'MovieBox took too long to answer. Open this title again to retry.',
+  standin: 'MovieBox is sending a short stand-in clip instead of this title. Try it again later.',
 };
 /* Why a lookup failed: what Proteus said on the way, else whether Proteus is up at all, else MovieBox. */
 async function troubleOf(ctx) {
@@ -470,8 +540,8 @@ async function troubleOf(ctx) {
   }
   return ctx.late ? 'slow' : 'moviebox';
 }
-async function troubleStreams(ctx) {
-  const said = TROUBLE[await troubleOf(ctx)];
+async function troubleStreams(ctx, why = '') {
+  const said = TROUBLE[why || await troubleOf(ctx)];
   return [{name: 'Pithos', title: said, description: said, externalUrl: ctx.setupUrl}];
 }
 async function streamsFor(ctx, type, rawId, timings = []) {
@@ -499,7 +569,9 @@ async function streamsFor(ctx, type, rawId, timings = []) {
   if (!token) return troubleStreams(ctx);
   if (!meta) return [];
   // The player domain is the same for every title and only needs the token: fetch it beside the search instead of after it.
+  // So is the TV app's visitor login.
   const domainTask = timed('domain', () => playerDomain(ctx, token).catch(() => SITE_ORIGIN));
+  const tvLogin = timed('tvtoken', () => tvToken(ctx).catch(() => null));
   const query = stripTitle(meta.name).slice(0, 80) || meta.name;
   let candidates = await timed('search', () => searchMovieBox(ctx, query).catch(() => null));
   if (!candidates) return troubleStreams(ctx);
@@ -519,9 +591,23 @@ async function streamsFor(ctx, type, rawId, timings = []) {
   const domain = await domainTask;
   const referer = `${domain}/spa/videoPlayPage/movies/${detailPath}?id=${subjectId}&type=/movie/detail&detailSe=${isSeries ? season : 0}&detailEp=${isSeries ? episode : 0}&lang=en`;
   const qs = `subjectId=${encodeURIComponent(subjectId)}&se=${season}&ep=${episode}&detailPath=${encodeURIComponent(detailPath)}&host=${SITE_HOST}`;
-  const play = await timed('play', () => webGet(ctx, `/subject/play?${qs}`, {token, referer}).catch(() => null));
-  if (play?.status !== 200 || !play.json) return troubleStreams(ctx);
-  const streams = await timed('sign', () => streamsForConfig(ctx, play?.json?.data, {isSeries, season, episode}));
+  // The website and the TV app side by side: the website gave up to 2160p until it turned to stand-ins on 25 Dec, the TV
+  // app gives 360p and 480p. Whichever has the real film plays; null is a call that failed.
+  const tvAuth = await tvLogin;
+  const [play, tv] = await Promise.all([
+    timed('play', () => webGet(ctx, `/subject/play?${qs}`, {token, referer}).catch(() => null)),
+    timed('tv', () => tvPlay(ctx, subjectId, season, episode, tvAuth).catch(() => null)),
+  ]);
+  const web = play?.status === 200 && play.json ? play.json.data ?? {} : null;
+  const sources = [web && {data: web, referer: CDN_REFERER}, tv && {data: tv, referer: null}].filter(Boolean);
+  const found = candidateStreams(sources, {isSeries, season, episode});
+  if (!found.length) {
+    // Never remembered: a stand-in or a failed call says nothing lasting about the title, so the next open asks again.
+    if (sources.some(source => standIns(source.data))) return troubleStreams(ctx, 'standin');
+    if (sources.length < 2) return troubleStreams(ctx);
+    return remember([]);
+  }
+  const streams = await timed('sign', () => streamsForConfig(ctx, found));
   return remember(streams);
 }
 

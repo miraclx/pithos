@@ -269,8 +269,9 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
     if (href.startsWith('https://home.test/')) {
       if (mode === 'down') throw new TypeError('fetch failed');
       if (href === 'https://home.test/healthz') return new Response('ok');
-      signed++;
       const [body, sig] = href.slice('https://home.test/s/'.length).split('.');
+      // The TV app's visitor login goes out beside the search; count the MovieBox phone-app lookups the budget cuts.
+      if (!JSON.parse(Buffer.from(body, 'base64url').toString()).u.startsWith('https://tv.aoneroom.com')) signed++;
       if (createHmac('sha256', 'home-secret').update(body).digest('base64url') !== sig) return new Response('bad signature', {status: 403});
       if (mode === 'moviebox') return new Response('target unreachable', {status: 502});
       if (mode === 'old') {
@@ -306,6 +307,117 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
     assert.match(await troubleFor('home-secret'), /took too long/);
     assert.equal(signed, 1, 'the budget cuts the retries short');
   } finally {globalThis.fetch = realFetch; Date.now = realNow;}
+}
+
+// Since 25 Dec 2026 the website's play answer holds only MovieBox's 23-second stand-in. Shapes recorded live that day
+// (Elf on tv.aoneroom.com), with made-up URLs: several qualities name one file, and that CDN wants no Referer.
+const STAND_IN_PLAY = {code: 0, message: 'ok', data: {hasResource: true, streams: [{format: 'MP4', id: '1', url: 'https://macdn.aoneroom.com/other/2026/10/10/80da52722ee7de7a4303290af6783424.mp4', resolutions: '1080,720,480', size: '824720', duration: 23, codecName: 'h264'}]}};
+const TV_PLAY = {code: 0, message: 'ok', data: {title: 'Mock Film', streams: [], resources: [
+  {url: 'https://tvcdn.test/convert-h264/low.mp4?sign=x&t=1', duration: 5803, resolution: '360p', codec: 'h264', linkType: 'OutsideUrl', se: 0, ep: 0, resourceId: '71'},
+  {url: 'https://tvcdn.test/resource/main.mp4?sign=y&t=1', duration: 5803, resolution: '1080p', codec: 'h264', linkType: 'OutsideUrl', se: 0, ep: 0, resourceId: '73'},
+  {url: 'https://tvcdn.test/resource/main.mp4?sign=y&t=1', duration: 5803, resolution: '480p', codec: 'h264', linkType: 'OutsideUrl', se: 0, ep: 0, resourceId: '72'},
+]}};
+const TV_STAND_IN = {code: 0, message: 'ok', data: {resources: [{url: 'https://macdn.aoneroom.com/other/2026/10/10/80da52722ee7de7a4303290af6783424.mp4', duration: 23, resolution: '480p', codec: 'h264'}]}};
+{
+  let tvAnswer = TV_STAND_IN, plays = 0;
+  const seen = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const href = String(url), headers = new Headers(init.headers);
+    seen.push({href, method: init.method ?? 'GET', headers, body: init.body});
+    const json = (data, extra = {}) => new Response(JSON.stringify(data), {status: 200, headers: {'content-type': 'application/json', ...extra}});
+    if (href.includes('/meta/movie/tt44444444.json')) return json({meta: {name: 'Mock Film', releaseInfo: '2026'}});
+    if (href.includes('apig.inmoviebox.com')) return json({}, {'x-user': JSON.stringify({token: 'tok-1'})});
+    if (href.includes('/subject-api/search/v2')) return json({data: {results: [{subjects: [{subjectType: 1, title: 'Mock Film', releaseDate: '2026-02-01', subjectId: '5818215316253462312', detailUrl: ''}]}]}});
+    if (href.includes('/media-player/get-domain')) return json({data: 'https://moviebox.ph'});
+    if (href.startsWith('https://tv.aoneroom.com/wefeed-tv-bff/user/visitor-login')) return json({code: 0, data: {token: 'tv-tok'}});
+    if (href.startsWith('https://tv.aoneroom.com/wefeed-tv-bff/subject/play-info/v2')) return json(tvAnswer);
+    if (href.includes('/subject/play')) {plays++; return json(STAND_IN_PLAY);}
+    throw new Error('unexpected fetch ' + href);
+  };
+  const env = {CONFIG_KEY: 'stand-in-key'}, tok = await sealConfig(env, {videoMode: 'direct'});
+  const ask = async () => worker.fetch(new Request(`https://pithos.test/c/${tok}/stream/movie/tt44444444.json`), env);
+  try {
+    // Only stand-ins: one stream that says so and opens setup, and nothing remembered, so the next open asks again.
+    let res = await ask(), streams = (await res.json()).streams;
+    assert.equal(streams.length, 1); assert.equal(streams[0].url, undefined);
+    assert.match(streams[0].title, /short stand-in clip instead of this title\. Try it again later/);
+    assert.equal(streams[0].externalUrl, `https://pithos.test/c/${tok}/configure`);
+    res = await ask(); await res.json();
+    assert.match(res.headers.get('server-timing') ?? '', /desc=miss/, 'a stand-in answer is not cached');
+    assert.equal(plays, 2);
+    // The TV app's files play, one per file at its lowest label, without the Referer its CDN refuses.
+    tvAnswer = TV_PLAY;
+    res = await ask(); streams = (await res.json()).streams;
+    assert.deepEqual(streams.map(stream => [stream.title, stream.url]), [['480p · MP4 · H264', 'https://tvcdn.test/resource/main.mp4?sign=y&t=1'], ['360p · MP4 · H264', 'https://tvcdn.test/convert-h264/low.mp4?sign=x&t=1']]);
+    assert.deepEqual(streams[0].behaviorHints.proxyHeaders.request, {'User-Agent': BROWSER});
+    assert.ok(!JSON.stringify(streams).includes('aoneroom.com/other/'), 'the stand-in never reaches the list');
+    const tvCall = seen.find(call => call.href.includes('/wefeed-tv-bff/subject/play-info/v2'));
+    assert.ok(tvCall.href.endsWith('?subjectId=5818215316253462312&se=0&ep=0'));
+    assert.equal(tvCall.headers.get('authorization'), 'Bearer tv-tok');
+    assert.equal(JSON.parse(tvCall.headers.get('x-client-info')).package_name, 'com.community.mbox.tv');
+    assert.match(tvCall.headers.get('x-tr-signature'), /^\d+\|2\|[A-Za-z0-9+/]+=*$/);
+    assert.equal(tvCall.headers.get('x-client-status'), null, 'the TV app sends no client status');
+    const login = seen.find(call => call.href.includes('/visitor-login'));
+    assert.deepEqual([login.method, login.body], ['POST', '{}']);
+    // Through Proteus, the signed video link carries the browser User-Agent and no Referer.
+    const relayEnv = {CONFIG_KEY: 'stand-in-key'}, relayTok = await sealConfig(relayEnv, {relayUrl: 'https://proteus.test', relaySecret: 'relay-secret', videoMode: 'relay'});
+    const direct = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      const href = String(url);
+      if (!href.startsWith('https://proteus.test/s/')) return direct(url, init);
+      const claim = JSON.parse(Buffer.from(href.slice('https://proteus.test/s/'.length).split('.')[0], 'base64url').toString());
+      return direct(claim.u, {...init, headers: claim.h});
+    };
+    res = await worker.fetch(new Request(`https://pithos.test/c/${relayTok}/stream/movie/tt44444444.json`), relayEnv);
+    streams = (await res.json()).streams;
+    const videoClaim = JSON.parse(Buffer.from(streams[0].url.split('/s/')[1].split('.')[0], 'base64url').toString());
+    assert.equal(videoClaim.u, 'https://tvcdn.test/resource/main.mp4?sign=y&t=1');
+    assert.deepEqual(videoClaim.h, {'User-Agent': BROWSER});
+  } finally {globalThis.fetch = realFetch;}
+}
+
+// MovieBox's anonymous tokens and player domain are shared by every install link: the isolate's Map, then Cloudflare's
+// cache, keyed by name and never by link. A refused token is dropped for everyone and minted once more.
+{
+  const realNow = Date.now, store = new Map(), puts = [], dropped = [];
+  let tokens = 0, domains = 0, logins = 0, refuse = true;
+  const searches = [];
+  Date.now = () => realNow() + 3 * 60 * 60 * 1000; // past every Map entry the tests above left
+  globalThis.caches = {default: {
+    match: async (key) => store.has(key) ? new Response(store.get(key)) : undefined,
+    put: async (key, res) => {puts.push(key); store.set(key, await res.text());},
+    delete: async (key) => {dropped.push(key); return store.delete(key);},
+  }};
+  store.set('https://shared.pithos/moviebox/mobile-token', JSON.stringify({value: 'tok-cached', until: Date.now() + 60000}));
+  globalThis.fetch = async (url, init = {}) => {
+    const href = String(url), headers = new Headers(init.headers);
+    const json = (data, extra = {}, status = 200) => new Response(JSON.stringify(data), {status, headers: {'content-type': 'application/json', ...extra}});
+    if (href.includes('/meta/movie/tt33333333.json')) return json({meta: {name: 'Shared Film', releaseInfo: '2026'}});
+    if (href.includes('apig.inmoviebox.com')) {tokens++; return json({}, {'x-user': JSON.stringify({token: 'tok-fresh'})});}
+    if (href.includes('/subject-api/search/v2')) {
+      searches.push(headers.get('authorization'));
+      if (refuse && headers.get('authorization') === 'Bearer tok-cached') {refuse = false; return json({code: 441, message: 'miss token'}, {}, 441);}
+      return json({data: {results: [{subjects: [{subjectType: 1, title: 'Shared Film', releaseDate: '2026-02-01', subjectId: '42', detailUrl: ''}]}]}});
+    }
+    if (href.includes('/media-player/get-domain')) {domains++; return json({data: 'https://moviebox.ph'});}
+    if (href.includes('/visitor-login')) {logins++; return json({code: 0, data: {token: 'tv-shared'}});}
+    if (href.includes('/wefeed-tv-bff/subject/play-info/v2')) return json(TV_PLAY);
+    if (href.includes('/subject/play')) return json(STAND_IN_PLAY);
+    throw new Error('unexpected fetch ' + href);
+  };
+  const env = {CONFIG_KEY: 'shared-key'};
+  const first = await sealConfig(env, {videoMode: 'direct'}), second = await sealConfig(env, {videoMode: 'direct'});
+  try {
+    for (const tok of [first, second]) {
+      const {streams} = await (await worker.fetch(new Request(`https://pithos.test/c/${tok}/stream/movie/tt33333333.json`), env)).json();
+      assert.equal(streams[0].url, 'https://tvcdn.test/resource/main.mp4?sign=y&t=1');
+    }
+    assert.deepEqual(searches, ['Bearer tok-cached', 'Bearer tok-fresh', 'Bearer tok-fresh'], 'the cached token, refused once, then one fresh token for both links');
+    assert.deepEqual([tokens, domains, logins], [1, 1, 1], 'one mint each across two install links');
+    assert.deepEqual(dropped, ['https://shared.pithos/moviebox/mobile-token']);
+    assert.deepEqual(puts.sort(), ['https://shared.pithos/moviebox/mobile-token', 'https://shared.pithos/moviebox/player-domain', 'https://shared.pithos/moviebox/tv-token']);
+    for (const [key, body] of store) assert.ok(![first, second].some(tok => key.includes(tok) || body.includes(tok)), 'nothing per link in the shared cache');
+  } finally {globalThis.fetch = realFetch; Date.now = realNow; delete globalThis.caches;}
 }
 
 console.log('pithos tests passed');
