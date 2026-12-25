@@ -128,6 +128,11 @@ const VECTORS = [
     payload: '{"u":"https://example.com/search","m":"POST","b":"OOdiz61jGTMitUdLwsbt-4vrK6E5H3lpUfmiVbnRZZ0","exp":4102444800}',
     capability: 'eyJ1IjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9zZWFyY2giLCJtIjoiUE9TVCIsImIiOiJPT2RpejYxakdUTWl0VWRMd3NidC00dnJLNkU1SDNscFVmbWlWYm5SWlowIiwiZXhwIjo0MTAyNDQ0ODAwfQ.fy_5mhijV3K7aVB2pw1Lf_k1FonMN-8dJFFOWK8NpiQ',
   },
+  {
+    secret: 'example-secret-for-the-proteus-test-vectors',
+    payload: '{"u":"https://example.com/live/master.m3u8","r":"hls","exp":4102444800}',
+    capability: 'eyJ1IjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9saXZlL21hc3Rlci5tM3U4IiwiciI6ImhscyIsImV4cCI6NDEwMjQ0NDgwMH0.afAy2SCCuzXpmyCkTlu9akOF8odEFF_JDoY5djEQKO0',
+  },
 ];
 for (const vector of VECTORS) {
   assert.ok(Buffer.byteLength(vector.secret) >= 32, 'Proteus refuses a secret under 32 bytes');
@@ -437,9 +442,10 @@ const TV_STAND_IN = {code: 0, message: 'ok', data: {resources: [{url: 'https://m
   } finally {globalThis.fetch = realFetch; Date.now = realNow; delete globalThis.caches;}
 }
 
-// Through Proteus: no DASH, whose manifest builds segment addresses Proteus can't sign one by one, and HLS ends in
-// /stream.m3u8 for a Proteus that takes a name after the link. An earlier Proteus answers 404 to that, so it gets the
-// plain link. Straight from MovieBox, DASH stays.
+// Through Proteus: no DASH, whose manifest builds segment addresses Proteus can't sign one by one, and HLS asks Proteus
+// to sign its playlist's entries (r: 'hls') and ends in /stream.m3u8 for a Proteus that takes a name after the link.
+// An earlier Proteus answers 404 to that, so it gets the plain link, still with r, which every Proteus build ignores
+// when it does not know it. Straight from MovieBox, DASH stays.
 {
   const PLAY = {code: 0, message: 'ok', data: {
     streams: [{url: 'https://cdn.test/film.mp4', resolutions: '720', duration: 6000}],
@@ -474,11 +480,14 @@ const TV_STAND_IN = {code: 0, message: 'ok', data: {resources: [{url: 'https://m
     assert.deepEqual(streams.map(stream => stream.title), ['1080p · HLS', '720p · MP4'], 'no DASH through Proteus');
     assert.ok(streams[0].url.endsWith('/stream.m3u8'));
     assert.equal(claimOf(streams[0].url).u, 'https://cdn.test/hls/master.m3u8');
+    assert.equal(claimOf(streams[0].url).r, 'hls', 'an HLS link asks Proteus to sign its entries');
     assert.ok(!streams[1].url.split('/s/')[1].includes('/'), 'a file keeps the plain link');
+    assert.equal(claimOf(streams[1].url).r, undefined, 'a file comes back as sent');
     assert.ok(streams.every(stream => !('kind' in stream)));
     streams = await streamsThrough('https://old.proteus.test');
     assert.deepEqual(streams.map(stream => stream.title), ['1080p · HLS', '720p · MP4']);
     assert.ok(!streams[0].url.split('/s/')[1].includes('/'), 'an earlier Proteus gets the plain link');
+    assert.equal(claimOf(streams[0].url).r, 'hls');
     await streamsThrough('https://new.proteus.test');
     assert.deepEqual(probes, ['new', 'old'], 'each Proteus is asked once');
     const direct = streamsFromPlay(PLAY.data);

@@ -517,10 +517,9 @@ const directStream = ({request, videoSize, kind, ...stream}) => ({...stream, beh
 export function streamsFromPlay(playData, opts = {}) {
   return candidateStreams([{data: playData, referer: CDN_REFERER}], opts).map(directStream);
 }
-/* Proteus relays HLS whole since 25 Dec 2026 (its commit cc1445e): it signs each playlist entry into its own link, and
-   takes /s/<link>/<name> so a player that picks a format by the extension sees one. An earlier Proteus answers 404 to
-   that path, so ask each Proteus once an hour, and only when there is HLS to send: a newer one calls the probe's
-   made-up link "malformed" (400). An earlier one gets the plain link, as before. */
+/* Proteus takes /s/<link>/<name> since v0.1.0, so a player that picks a format by the extension sees one. An earlier
+   Proteus answers 404 to that path, so ask each Proteus once an hour, and only when there is HLS to send: a newer one
+   calls the probe's made-up link "malformed" (400). An earlier one gets the plain link, as before. */
 const namedRelays = new Map();
 async function relayTakesNames(ctx) {
   const hit = namedRelays.get(ctx.relay.url);
@@ -542,7 +541,10 @@ async function streamsForConfig(ctx, base) {
   const exp = Math.floor(Date.now() / 1000) + 86400;
   return Promise.all(relayable.map(async ({request, videoSize, kind, ...stream}) => {
     // The CDN rejects a request without a browser-like User-Agent. Sign one for the relay so the player's UA does not matter.
-    const cap = await signCapability(ctx.relay.secret, {u: stream.url, m: ['GET', 'HEAD'], h: {...request, 'User-Agent': WEB_UA}, exp});
+    // r: 'hls' asks Proteus to sign each playlist entry into its own link, so the whole stream comes through it. v0.2.0
+    // rewrites only on r; v0.1.0 rewrites HLS anyway, and every Proteus build ignores a claim field it does not know.
+    const claim = {u: stream.url, m: ['GET', 'HEAD'], h: {...request, 'User-Agent': WEB_UA}, exp, ...(kind === 'HLS' ? {r: 'hls'} : {})};
+    const cap = await signCapability(ctx.relay.secret, claim);
     const name = named && kind === 'HLS' ? '/stream.m3u8' : '';
     return {...stream, url: `${ctx.relay.url}/s/${cap}${name}`, ...(videoSize ? {behaviorHints: {videoSize}} : {})};
   }));
