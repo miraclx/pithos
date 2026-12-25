@@ -1,10 +1,12 @@
-// Plays a film and an episode from MovieBox for real, through Pithos's own lookup straight from MovieBox (no Proteus),
-// and names the step that broke: lookup, token, search, subject, play or file.
+// Plays a film and an episode from MovieBox for real, through Pithos's own lookup, and names the step that broke:
+// lookup, token, search, subject, play or file. Straight from MovieBox, or through a Proteus when PROTEUS_URL and
+// PROTEUS_SECRET are set, as Pithos goes in relay mode (MovieBox refuses some regions, GitHub's among them).
 //   npm run live                                  Elf, and Breaking Bad S1E1
 //   npm run live -- movie:tt0319343 series:tt0903747:1:1
 // Exit 0: every step worked. Exit 1: MovieBox changed something, or sent a stand-in. Exit 2: the check could not get
 // through from this network (refused, no answer, too slow), or Cinemeta failed; that says nothing about MovieBox's API.
-// It never prints a link: MovieBox's file links carry signatures. Only hosts, paths, statuses and short reasons.
+// It never prints a link: MovieBox's file links carry signatures, and a Proteus's address is its owner's. Only MovieBox's
+// hosts, paths, statuses and short reasons.
 import {appendFileSync} from 'node:fs';
 import {configContext, entriesOf, isStandIn, pickCandidate, streamsFor} from './src/index.js';
 
@@ -17,11 +19,12 @@ const RETRY_MS = 20000, FILE_MS = 15000, HEAD_BYTES = 256 * 1024, SMALLEST = 10 
 const VERDICT = {
   changed: 'MovieBox answered differently than Pithos expects: it changed something.',
   standin: 'MovieBox sent a stand-in clip instead of the title.',
-  blocked: 'MovieBox refused this network. That looks like an IP block (GitHub runs this on datacenter IPs), not an API change: run it from another network to tell.',
+  blocked: 'MovieBox refused this network or its region, not the request: run it from another network, or through a Proteus (PROTEUS_URL, PROTEUS_SECRET), to tell.',
   unreachable: 'MovieBox did not answer from here in time: it is down, or it drops this network.',
   elsewhere: 'Cinemeta, which names the title for Pithos, failed. MovieBox was not reached.',
 };
 const SERIOUS = new Set(['changed', 'standin']);
+const RELAY = process.env.PROTEUS_URL && process.env.PROTEUS_SECRET ? {relayUrl: process.env.PROTEUS_URL.replace(/\/+$/, ''), relaySecret: process.env.PROTEUS_SECRET} : null;
 
 const clean = (value, most = 90) => String(value ?? '').replace(/https?:\/\/\S+/g, '<link>').replace(/\s+/g, ' ').trim().slice(0, most);
 const mb = (bytes) => `${Math.round(bytes / 1024 / 1024)} MB`;
@@ -72,6 +75,8 @@ function verdictOf(events) {
   if (!real.length || real.every(event => event.error)) return 'unreachable';
   const refused = (event) => !event.error && [401, 403, 429, 451].includes(event.status)
     && (!event.json ? true : PLACE.test(String(event.json.message ?? '')));
+  // MovieBox naming the place it was asked from ("Service not available in current region") is about where, whatever else came back.
+  if (real.some(event => refused(event) && event.json && PLACE.test(String(event.json.message ?? '')))) return 'blocked';
   return real.some(refused) && !real.some(event => !event.error && !refused(event) && event.status !== 200) ? 'blocked' : 'changed';
 }
 function resultsOf(event) {
@@ -132,7 +137,7 @@ async function checkFile(stream) {
   try {
     res = await fetch(stream.url, {headers: {...request, Range: `bytes=0-${HEAD_BYTES - 1}`}, redirect: 'follow', signal: AbortSignal.timeout(FILE_MS)});
   } catch (error) {return {ok: false, said: `the CDN gave no answer (${errorText(error)})`, verdict: 'unreachable'};}
-  const host = new URL(res.url || stream.url).host, type = (res.headers.get('content-type') ?? '').split(';')[0] || 'no content type';
+  const host = RELAY && (res.url || stream.url).startsWith(RELAY.relayUrl) ? 'Proteus' : new URL(res.url || stream.url).host, type = (res.headers.get('content-type') ?? '').split(';')[0] || 'no content type';
   if (res.status !== 206 && res.status !== 200) {
     const event = await record(res.url || stream.url, res);
     return {ok: false, said: `${stream.title} from ${host}: ${said(event)}`, verdict: verdictOf([event])};
@@ -155,7 +160,7 @@ async function checkFile(stream) {
 /* One run of the flow for one title: each step's line, and the first that broke. */
 async function attempt({type, id}, round) {
   const events = [], timings = [], steps = [];
-  const ctx = configContext({videoMode: 'direct'}, `live:${round}:${type}:${id}`, 'https://pithos.invalid/configure');
+  const ctx = configContext(RELAY ? {videoMode: 'relay', ...RELAY} : {videoMode: 'direct'}, `live:${round}:${type}:${id}`, 'https://pithos.invalid/configure');
   ctx.deadline = Date.now() + DEADLINE;
   ctx.watch = (url, res, error) => events.push(record(url, res, error));
   const started = performance.now();
@@ -219,7 +224,7 @@ const say = (line = '') => {lines.push(line); console.log(line);};
 const titles = process.argv.slice(2).length
   ? process.argv.slice(2).map(arg => {const [type, ...id] = arg.split(':'); return {type, id: id.join(':'), label: `${type} ${id.join(':')}`};})
   : TITLES;
-say(`Pithos live check, ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC, straight from MovieBox`);
+say(`Pithos live check, ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC, ${RELAY ? 'through Proteus' : 'straight from MovieBox'}`);
 const failures = [];
 for (const title of titles) {
   if (!['movie', 'series'].includes(title.type) || !/^tt\d+(?::\d+:\d+)?$/.test(title.id)) {say(`skipped "${title.type}:${title.id}": use movie:tt123 or series:tt123:1:1`); continue;}

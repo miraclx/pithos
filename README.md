@@ -105,7 +105,12 @@ Elf (movie tt0319343), 3.4 s
 ```
 
 When a step breaks, it names that step and what MovieBox answered. When MovieBox turns away the network the check runs
-from, it says that instead, since MovieBox itself has not changed.
+from, it says that instead, since MovieBox itself has not changed. MovieBox turns away some regions, GitHub's among
+them, so to check from there it goes through your Proteus, the way Pithos does in relay mode:
+
+    PROTEUS_URL=https://proteus.example.opentunnel.xyz PROTEUS_SECRET=... npm run live
+
+GitHub's run reads those two from the repository's secrets.
 
 ## Contributing
 

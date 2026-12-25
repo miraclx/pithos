@@ -1,5 +1,7 @@
 # Every six hours, play a film and an episode from MovieBox for real (npm run live), so a change on MovieBox's side
-# turns this red and GitHub emails the owner. Needs no secrets: the app key it signs with is public in src/index.js.
+# turns this red and GitHub emails the owner. MovieBox refuses GitHub's region, so it goes through the owner's Proteus,
+# as Pithos does: its address and secret are the repository secrets PROTEUS_URL and PROTEUS_SECRET. A Proteus that is
+# off reads "could not check", told apart from MovieBox changing something.
 name: MovieBox check
 on:
   schedule:
@@ -22,3 +24,6 @@ jobs:
         with:
           node-version: 22
       - run: npm run live
+        env:
+          PROTEUS_URL: ${{ secrets.PROTEUS_URL }}
+          PROTEUS_SECRET: ${{ secrets.PROTEUS_SECRET }}
