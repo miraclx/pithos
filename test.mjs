@@ -444,8 +444,8 @@ const TV_STAND_IN = {code: 0, message: 'ok', data: {resources: [{url: 'https://m
 
 // Through Proteus: no DASH, whose manifest builds segment addresses Proteus can't sign one by one, and HLS asks Proteus
 // to sign its playlist's entries (r: 'hls') and ends in /stream.m3u8 for a Proteus that takes a name after the link.
-// An earlier Proteus answers 404 to that, so it gets the plain link, still with r, which every Proteus build ignores
-// when it does not know it. Straight from MovieBox, DASH stays.
+// An earlier Proteus answers 404 to that, so it gets the plain link, still with r: every Proteus before v0.2.0 ignores
+// a field it does not know. Straight from MovieBox, DASH stays.
 {
   const PLAY = {code: 0, message: 'ok', data: {
     streams: [{url: 'https://cdn.test/film.mp4', resolutions: '720', duration: 6000}],

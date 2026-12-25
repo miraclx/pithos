@@ -541,8 +541,10 @@ async function streamsForConfig(ctx, base) {
   const exp = Math.floor(Date.now() / 1000) + 86400;
   return Promise.all(relayable.map(async ({request, videoSize, kind, ...stream}) => {
     // The CDN rejects a request without a browser-like User-Agent. Sign one for the relay so the player's UA does not matter.
-    // r: 'hls' asks Proteus to sign each playlist entry into its own link, so the whole stream comes through it. v0.2.0
-    // rewrites only on r; v0.1.0 rewrites HLS anyway, and every Proteus build ignores a claim field it does not know.
+    // r: 'hls' asks Proteus to sign each playlist entry into its own link, so the whole stream comes through it. Every
+    // Proteus takes it: v0.2.0 rewrites only on r, and earlier builds ignore a field they do not know (v0.1.0 rewrites
+    // HLS anyway). From v0.2.0 Proteus refuses a claim field it does not know, so gate any new field on the relay's
+    // version, found by a probe like relayTakesNames, before sending it.
     const claim = {u: stream.url, m: ['GET', 'HEAD'], h: {...request, 'User-Agent': WEB_UA}, exp, ...(kind === 'HLS' ? {r: 'hls'} : {})};
     const cap = await signCapability(ctx.relay.secret, claim);
     const name = named && kind === 'HLS' ? '/stream.m3u8' : '';
