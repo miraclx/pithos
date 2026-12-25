@@ -80,8 +80,10 @@ It answers on that computer only; `PORT` changes the port.
 - **The link** is your Proteus URL, secret and video choice, sealed with AES-256-GCM under SHA-256 of `CONFIG_KEY`.
 - **Each lookup** is a Proteus link signed for one MovieBox URL, its method and its headers, good for five minutes.
 - **Each video link** is signed for one file, `GET` and `HEAD` only, good for a day. Stremio asks for fresh ones
-  when you open a title. An HLS link also asks Proteus to sign each entry of its playlist, so every part of the
-  stream comes through Proteus.
+  when you open a title. An HLS or DASH video is signed for the folder its manifest sits in, so the manifest and each
+  segment beside it come through the same link, and Proteus rewrites any entry that points outside that folder. A
+  Proteus before v0.3.0 gets the HLS playlist's own link with each entry signed by Proteus, and no DASH; Pithos asks
+  each Proteus which it is once an hour.
 - **Stream responses** carry a `Server-Timing` header with the time each lookup stage took.
 
 ## Know when MovieBox changes

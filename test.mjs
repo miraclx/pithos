@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 const BROWSER = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
 import {createHash, createHmac} from 'node:crypto';
-import worker, {cleanConfig, cleanRelayUrl, configContext, hmacMd5B64, md5Hex, openConfig, pickCandidate, sealConfig, signCapability, streamsFor, streamsFromPlay} from './src/index.js';
+import worker, {cleanConfig, cleanRelayUrl, configContext, folderOf, hmacMd5B64, md5Hex, openConfig, pickCandidate, sealConfig, signCapability, streamsFor, streamsFromPlay} from './src/index.js';
 
 assert.equal(md5Hex('abc'), createHash('md5').update('abc').digest('hex'));
 assert.equal(md5Hex(''), 'd41d8cd98f00b204e9800998ecf8427e');
@@ -442,25 +442,32 @@ const TV_STAND_IN = {code: 0, message: 'ok', data: {resources: [{url: 'https://m
   } finally {globalThis.fetch = realFetch; Date.now = realNow; delete globalThis.caches;}
 }
 
-// Through Proteus: no DASH, whose manifest builds segment addresses Proteus can't sign one by one, and HLS asks Proteus
-// to sign its playlist's entries (r: 'hls') and ends in /stream.m3u8 for a Proteus that takes a name after the link.
-// An earlier Proteus answers 404 to that, so it gets the plain link, still with r: every Proteus before v0.2.0 ignores
-// a field it does not know. Straight from MovieBox, DASH stays.
+// Through Proteus, each video gets the link shape its Proteus takes, found by one signed probe per Proteus an hour.
+// v0.3.0 ("bad path"): HLS and DASH as folder links of their folder with r, files as file links. v0.2.0 ("unknown
+// field") and v0.1.x ("bad payload"): HLS as a file link with r: 'hls' named /stream.m3u8, and no DASH. A build before
+// v0.1.0 (404): the same, with no name. Straight from MovieBox, DASH stays.
 {
   const PLAY = {code: 0, message: 'ok', data: {
     streams: [{url: 'https://cdn.test/film.mp4', resolutions: '720', duration: 6000}],
-    hls: [{url: 'https://cdn.test/hls/master.m3u8', resolutions: '1080', duration: 6000}],
-    dash: [{url: 'https://cdn.test/dash/film.mpd', resolutions: '2160', duration: 6000}],
+    hls: [{url: 'https://cdn.test/hls/master.m3u8?t=1', resolutions: '1080', duration: 6000}],
+    dash: [{url: 'https://cdn.test/dash/abc/film.mpd', resolutions: '2160', duration: 6000}, {url: 'https://cdn.test/root.mpd', resolutions: '480', duration: 6000}],
   }};
+  const answers = {v3: [400, 'bad path'], v2: [400, 'unknown field'], v1: [400, 'bad payload'], v0: [404, ''], down: [502, 'target unreachable']};
   const probes = [];
+  const claimOf = (link) => JSON.parse(Buffer.from(link.split('/s/')[1].split('.')[0], 'base64url').toString());
   globalThis.fetch = async (url) => {
     const href = String(url);
     const json = (data, extra = {}) => new Response(JSON.stringify(data), {status: 200, headers: {'content-type': 'application/json', ...extra}});
     if (href.includes('/meta/movie/tt22222222.json')) return json({meta: {name: 'Format Film', releaseInfo: '2026'}});
-    const relayed = /^https:\/\/(new|old)\.proteus\.test\/s\/(.+)$/.exec(href);
+    const relayed = /^https:\/\/(v3|v2|v1|v0|down)\.proteus\.test\/s\/(.+)$/.exec(href);
     if (!relayed) throw new Error('unexpected fetch ' + href);
-    if (relayed[2] === 'probe/stream.m3u8') {probes.push(relayed[1]); return relayed[1] === 'new' ? new Response('malformed', {status: 400}) : new Response('', {status: 404});}
-    const target = JSON.parse(Buffer.from(relayed[2].split('.')[0], 'base64url').toString()).u;
+    if (relayed[2].endsWith('/probe;1')) {
+      assert.deepEqual(claimOf(href), {p: 'https://pithos-probe.invalid/folder/'}, 'the probe is a folder link no one can fetch');
+      probes.push(relayed[1]);
+      const [status, said] = answers[relayed[1]];
+      return new Response(said, {status});
+    }
+    const target = claimOf(href).u;
     if (target.includes('apig.inmoviebox.com')) return json({}, {'x-user': JSON.stringify({token: 'tok-format'})});
     if (target.includes('/subject-api/search/v2')) return json({data: {results: [{subjects: [{subjectType: 1, title: 'Format Film', releaseDate: '2026-03-01', subjectId: '77', detailUrl: ''}]}]}});
     if (target.includes('/media-player/get-domain')) return json({data: 'https://moviebox.ph'});
@@ -470,30 +477,62 @@ const TV_STAND_IN = {code: 0, message: 'ok', data: {resources: [{url: 'https://m
     throw new Error('unexpected target ' + target);
   };
   const env = {CONFIG_KEY: 'format-key'};
-  const streamsThrough = async (relayUrl) => {
-    const tok = await sealConfig(env, {relayUrl, relaySecret: 'example-secret-for-the-proteus-test-vectors', videoMode: 'relay'});
+  const streamsThrough = async (relay) => {
+    const tok = await sealConfig(env, {relayUrl: `https://${relay}.proteus.test`, relaySecret: 'example-secret-for-the-proteus-test-vectors', videoMode: 'relay'});
     return (await (await worker.fetch(new Request(`https://pithos.test/c/${tok}/stream/movie/tt22222222.json`), env)).json()).streams;
   };
-  const claimOf = (link) => JSON.parse(Buffer.from(link.split('/s/')[1].split('.')[0], 'base64url').toString());
+  const after = (stream) => stream.url.split('/s/')[1].split('.').slice(1).join('.').replace(/^[^/]*/, '');
   try {
-    let streams = await streamsThrough('https://new.proteus.test');
-    assert.deepEqual(streams.map(stream => stream.title), ['1080p · HLS', '720p · MP4'], 'no DASH through Proteus');
-    assert.ok(streams[0].url.endsWith('/stream.m3u8'));
-    assert.equal(claimOf(streams[0].url).u, 'https://cdn.test/hls/master.m3u8');
-    assert.equal(claimOf(streams[0].url).r, 'hls', 'an HLS link asks Proteus to sign its entries');
-    assert.ok(!streams[1].url.split('/s/')[1].includes('/'), 'a file keeps the plain link');
-    assert.equal(claimOf(streams[1].url).r, undefined, 'a file comes back as sent');
+    // v0.3.0: folder links for the manifests, DASH included; a file link for the file.
+    let streams = await streamsThrough('v3');
+    assert.deepEqual(streams.map(stream => stream.title), ['2160p · DASH', '1080p · HLS', '720p · MP4', '480p · DASH']);
+    const [dash, hls, file, rootDash] = streams.map(stream => ({claim: claimOf(stream.url), path: after(stream)}));
+    assert.deepEqual(dash.claim.p, 'https://cdn.test/dash/abc/');
+    assert.equal(dash.claim.r, 'dash');
+    assert.equal(dash.path, '/film.mpd', 'the folder link opens the manifest by its own name');
+    assert.equal(hls.claim.p, 'https://cdn.test/hls/');
+    assert.equal(hls.claim.r, 'hls');
+    assert.equal(hls.path, '/master.m3u8?t=1', 'the manifest keeps its query');
+    for (const {claim} of [dash, hls]) {
+      assert.ok(!('u' in claim) && !('m' in claim), 'a folder link names no file and reads only');
+      assert.equal(claim.h['User-Agent'], BROWSER);
+      assert.equal(claim.h.Referer, 'https://moviebox01.com/');
+      assert.ok(claim.exp > Date.now() / 1000 + 86000);
+    }
+    assert.deepEqual([file.claim.u, file.claim.r, file.path], ['https://cdn.test/film.mp4', undefined, ''], 'a file keeps its plain file link');
+    // A manifest at a host's root has no folder a link can name: a file link with r, which v0.3.0 also takes for DASH.
+    assert.deepEqual([rootDash.claim.u, rootDash.claim.r, rootDash.path], ['https://cdn.test/root.mpd', 'dash', '/stream.mpd']);
     assert.ok(streams.every(stream => !('kind' in stream)));
-    streams = await streamsThrough('https://old.proteus.test');
+
+    // v0.2.0 and v0.1.x: the HLS playlist as a file link with r and a name, and no DASH.
+    for (const relay of ['v2', 'v1']) {
+      streams = await streamsThrough(relay);
+      assert.deepEqual(streams.map(stream => stream.title), ['1080p · HLS', '720p · MP4'], `no DASH through ${relay}`);
+      assert.deepEqual(claimOf(streams[0].url), {u: 'https://cdn.test/hls/master.m3u8?t=1', m: ['GET', 'HEAD'], h: claimOf(streams[0].url).h, exp: claimOf(streams[0].url).exp, r: 'hls'});
+      assert.equal(after(streams[0]), '/stream.m3u8');
+      assert.equal(after(streams[1]), '');
+    }
+    // Before v0.1.0: no name either.
+    streams = await streamsThrough('v0');
     assert.deepEqual(streams.map(stream => stream.title), ['1080p · HLS', '720p · MP4']);
-    assert.ok(!streams[0].url.split('/s/')[1].includes('/'), 'an earlier Proteus gets the plain link');
+    assert.equal(after(streams[0]), '', 'an earlier Proteus gets the plain link');
     assert.equal(claimOf(streams[0].url).r, 'hls');
-    await streamsThrough('https://new.proteus.test');
-    assert.deepEqual(probes, ['new', 'old'], 'each Proteus is asked once');
+    // A Proteus that answers the probe some other way gets the plainest links, and is asked again next time.
+    streams = await streamsThrough('down');
+    assert.deepEqual(streams.map(stream => [stream.title, after(stream), 'p' in claimOf(stream.url)]), [['1080p · HLS', '', false], ['720p · MP4', '', false]]);
+    for (const relay of ['v3', 'v2', 'down']) await streamsThrough(relay);
+    assert.deepEqual(probes, ['v3', 'v2', 'v1', 'v0', 'down', 'down'], 'each Proteus is asked once an hour; one that gave no answer, again');
     const direct = streamsFromPlay(PLAY.data);
-    assert.deepEqual(direct.map(stream => stream.url), ['https://cdn.test/dash/film.mpd', 'https://cdn.test/hls/master.m3u8', 'https://cdn.test/film.mp4']);
+    assert.deepEqual(direct.map(stream => stream.url), ['https://cdn.test/dash/abc/film.mpd', 'https://cdn.test/hls/master.m3u8?t=1', 'https://cdn.test/film.mp4', 'https://cdn.test/root.mpd']);
     assert.ok(direct.every(stream => !('kind' in stream)));
   } finally {globalThis.fetch = realFetch;}
+}
+
+// A manifest's folder for a folder link: one folder deep at least, and a path Proteus takes as it stands.
+assert.deepEqual(folderOf('https://sbcdnw.test/dash/abc123/index_web.mpd'), {prefix: 'https://sbcdnw.test/dash/abc123/', rest: 'index_web.mpd'});
+assert.deepEqual(folderOf('https://cdn.test/hls/v/master.m3u8?t=1&s=a'), {prefix: 'https://cdn.test/hls/v/', rest: 'master.m3u8?t=1&s=a'});
+for (const href of ['https://cdn.test/index.m3u8', 'https://cdn.test/a/', 'https://cdn.test/a%2Fb/x.m3u8', 'https://cdn.test/a/x;y.m3u8', 'http://cdn.test/a/x.m3u8', 'https://u:p@cdn.test/a/x.m3u8', 'not a url']) {
+  assert.equal(folderOf(href), null, href);
 }
 
 // The live check (npm run live) sees a copy of every answer the flow gets, and each failed call, while the flow reads its own.

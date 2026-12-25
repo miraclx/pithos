@@ -4,7 +4,7 @@
 
 const MANIFEST = {
   id: 'org.aiohub.pithos',
-  version: '1.1.0',
+  version: '1.3.0',
   name: 'Pithos',
   description: 'MovieBox streams for Stremio.',
   resources: ['stream'],
@@ -517,38 +517,65 @@ const directStream = ({request, videoSize, kind, ...stream}) => ({...stream, beh
 export function streamsFromPlay(playData, opts = {}) {
   return candidateStreams([{data: playData, referer: CDN_REFERER}], opts).map(directStream);
 }
-/* Proteus takes /s/<link>/<name> since v0.1.0, so a player that picks a format by the extension sees one. An earlier
-   Proteus answers 404 to that path, so ask each Proteus once an hour, and only when there is HLS to send: a newer one
-   calls the probe's made-up link "malformed" (400). An earlier one gets the plain link, as before. */
-const namedRelays = new Map();
-async function relayTakesNames(ctx) {
-  const hit = namedRelays.get(ctx.relay.url);
-  if (hit && Date.now() - hit.at < DOMAIN_MS) return hit.named;
+/* What a Proteus takes, asked once an hour per Proteus and only when there is HLS or DASH to send, with one signed folder
+   link (v0.3.0's p) opened at a path every folder link refuses. Each build answers it its own way, before contacting
+   anyone: v0.3.0 "bad path" (folder links, which relay DASH); v0.2.0 "unknown field" and v0.1.x "bad payload" (a name
+   after the link); a build before v0.1.0 404. Any other answer (a refused secret, Proteus down) is not remembered, and
+   that request gets the plainest links. */
+const PLAIN = {names: false, folders: false};
+const relayAnswers = {'bad path': {names: true, folders: true}, 'unknown field': {names: true, folders: false}, 'bad payload': {names: true, folders: false}};
+const relays = new Map();
+async function relayTakes(ctx) {
+  const hit = relays.get(ctx.relay.url);
+  if (hit && Date.now() - hit.at < DOMAIN_MS) return hit.takes;
   const ms = timeLeft(ctx, PROBE);
-  if (ms < LEAST) return false;
-  const res = await fetch(`${ctx.relay.url}/s/probe/stream.m3u8`, {signal: AbortSignal.timeout(ms)}).catch(() => null);
-  if (!res) return false;
-  const named = res.status === 400 && (await res.text().catch(() => '')).trim() === 'malformed';
-  keep(namedRelays, ctx.relay.url, {at: Date.now(), named});
-  return named;
+  if (ms < LEAST) return PLAIN;
+  const probe = await signCapability(ctx.relay.secret, {p: 'https://pithos-probe.invalid/folder/'});
+  const res = await fetch(`${ctx.relay.url}/s/${probe}/probe;1`, {signal: AbortSignal.timeout(ms)}).catch(() => null);
+  const said = res?.status === 400 ? (await res.text().catch(() => '')).trim() : '';
+  const takes = res?.status === 404 ? PLAIN : relayAnswers[said];
+  if (!takes) return PLAIN;
+  keep(relays, ctx.relay.url, {at: Date.now(), takes});
+  return takes;
 }
+/* A manifest's folder and its path inside it, for a Proteus folder link: a folder at least one deep, and a path with
+   nothing a folder link refuses (Pithos keeps to no %, ; or backslash at all). Null when the URL has no such shape. */
+export function folderOf(href) {
+  let url;
+  try {url = new URL(href);} catch {return null;}
+  if (url.protocol !== 'https:' || url.username || url.password) return null;
+  const folder = new URL('.', url);
+  const rest = url.pathname.slice(folder.pathname.length);
+  if (folder.pathname === '/' || !rest || /[%;\\]/.test(url.pathname)) return null;
+  return {prefix: folder.href, rest: rest + url.search};
+}
+/* How each video goes through Proteus. A file: a link for that file, as always. An HLS or DASH manifest: a folder link
+   for its folder, with r so Proteus rewrites only the entries that would leave it; the path after the link is the
+   manifest's own, so its name is there for apps that read one. A Proteus before v0.3.0 refuses the folder field, so it
+   gets what v0.2.0 takes: HLS as a link for the playlist with r: 'hls' (every Proteus takes r; earlier ones ignore it),
+   named /stream.m3u8 when the Proteus takes a name, and no DASH, whose templates no one can sign one segment at a time. */
 async function streamsForConfig(ctx, base) {
   if (ctx.videoMode !== 'relay' || !ctx.relay) return base.map(directStream);
-  // Proteus can't relay DASH: its manifest builds segment addresses from templates Proteus can't sign one by one.
-  const relayable = base.filter(stream => stream.kind !== 'DASH');
-  const named = relayable.some(stream => stream.kind === 'HLS') && await relayTakesNames(ctx);
+  const takes = base.some(stream => stream.kind !== 'FILE') ? await relayTakes(ctx) : PLAIN;
+  const relayable = takes.folders ? base : base.filter(stream => stream.kind !== 'DASH');
   // A day: past any watch session and a hub's six-hour failover copy, while a link that leaks stops working the next day.
   const exp = Math.floor(Date.now() / 1000) + 86400;
   return Promise.all(relayable.map(async ({request, videoSize, kind, ...stream}) => {
     // The CDN rejects a request without a browser-like User-Agent. Sign one for the relay so the player's UA does not matter.
-    // r: 'hls' asks Proteus to sign each playlist entry into its own link, so the whole stream comes through it. Every
-    // Proteus takes it: v0.2.0 rewrites only on r, and earlier builds ignore a field they do not know (v0.1.0 rewrites
-    // HLS anyway). From v0.2.0 Proteus refuses a claim field it does not know, so gate any new field on the relay's
-    // version, found by a probe like relayTakesNames, before sending it.
-    const claim = {u: stream.url, m: ['GET', 'HEAD'], h: {...request, 'User-Agent': WEB_UA}, exp, ...(kind === 'HLS' ? {r: 'hls'} : {})};
-    const cap = await signCapability(ctx.relay.secret, claim);
-    const name = named && kind === 'HLS' ? '/stream.m3u8' : '';
-    return {...stream, url: `${ctx.relay.url}/s/${cap}${name}`, ...(videoSize ? {behaviorHints: {videoSize}} : {})};
+    const h = {...request, 'User-Agent': WEB_UA};
+    const r = {HLS: 'hls', DASH: 'dash'}[kind];
+    const folder = r && takes.folders ? folderOf(stream.url) : null;
+    let url;
+    if (folder) {
+      url = `${ctx.relay.url}/s/${await signCapability(ctx.relay.secret, {p: folder.prefix, h, exp, r})}/${folder.rest}`;
+    } else {
+      // A file link with r: v0.3.0 gives a DASH template a folder link of its own, so DASH still plays when its folder
+      // can't be named.
+      const cap = await signCapability(ctx.relay.secret, {u: stream.url, m: ['GET', 'HEAD'], h, exp, ...(r ? {r} : {})});
+      const name = takes.names && kind === 'HLS' ? '/stream.m3u8' : takes.names && kind === 'DASH' ? '/stream.mpd' : '';
+      url = `${ctx.relay.url}/s/${cap}${name}`;
+    }
+    return {...stream, url, ...(videoSize ? {behaviorHints: {videoSize}} : {})};
   }));
 }
 
