@@ -7,8 +7,10 @@ beside the rest.
 
 ## Where the video goes
 
-When you open a title, Pithos on Cloudflare asks MovieBox, through your Proteus, which files it has. That small lookup
-is all Cloudflare handles; video never passes through it. You pick the video’s path when you make your install link.
+When you open a title, Pithos asks MovieBox which files it has. MovieBox turns away lookups from Cloudflare’s network, so
+Pithos on Cloudflare asks through your Proteus; on a computer of your own it asks MovieBox directly (see
+[Run your own Pithos](#run-your-own-pithos)). That small lookup is all Pithos handles; video never passes through it. You
+pick the video’s path when you make your install link.
 
 **Through your Proteus** plays in every app, Stremio included:
 
