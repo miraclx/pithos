@@ -2,93 +2,80 @@
 
 [![MovieBox check](https://github.com/miraclx/pithos/actions/workflows/live.yml/badge.svg)](https://github.com/miraclx/pithos/actions/workflows/live.yml)
 
-Watch MovieBox films and series in Stremio. Open a title and Pithos lists its MovieBox streams, one per quality,
-beside the rest.
+Watch MovieBox films and series in Stremio. Open a title, and Pithos lists MovieBox’s copies of it, one per quality,
+beside your other streams. It works anywhere that takes an addon link: Stremio, [AIOStreams](https://github.com/Viren070/AIOStreams),
+or a hub on [AIOHub](https://github.com/miraclx/aiohub).
 
-## How it works
+## Set it up
 
-Open a title and Pithos asks MovieBox what it has, then lists each quality as a stream beside the rest. When you set it
-up, you choose how the video reaches you: through your Proteus, or straight from MovieBox.
-
-MovieBox turns away requests from Cloudflare, so the Pithos running there asks through your Proteus. Run Pithos on a
-computer of your own and it asks MovieBox itself ([Run your own Pithos](#run-your-own-pithos)).
-
-**Through your Proteus** plays in every app, Stremio included:
-
-```mermaid
-flowchart LR
-  app[Your app] --> proteus[Proteus] --> cdn[MovieBox CDN]
-```
-
-The video streams through the computer running Proteus as you watch: it passes each part on as it arrives and keeps
-nothing. Away from that computer’s network, its upload speed sets the quality you can play.
-
-**Straight from MovieBox** keeps that machine’s connection free. It plays in apps that send the Referer header
-MovieBox asks for, such as Odin:
-
-```mermaid
-flowchart LR
-  player[Odin] -- Referer --> cdn[MovieBox CDN]
-```
-
-## Install it
-
-Pithos finds each title through [Proteus](https://github.com/miraclx/proteus), so start there. Put Proteus on any
-machine MovieBox answers:
+The Pithos at [pithos.miraclx.workers.dev](https://pithos.miraclx.workers.dev) runs on Cloudflare, and MovieBox turns
+Cloudflare away. So it asks MovieBox through [Proteus](https://github.com/miraclx/proteus), on a computer of yours that
+MovieBox answers. Start Proteus there:
 
     cargo install --git https://github.com/miraclx/proteus
     proteus
 
-It prints a URL and a secret. Open [pithos.miraclx.workers.dev/configure](https://pithos.miraclx.workers.dev/configure):
+```
+your secret   <a new random secret>   (saved to ~/.config/proteus/secret)
+your url      https://proteus.k3v9q2m7xh4d.opentunnel.xyz
+```
+
+Open [pithos.miraclx.workers.dev/configure](https://pithos.miraclx.workers.dev/configure), paste both, and press
+**Check Proteus**:
 
 <img alt="The Pithos setup page: Proteus URL and secret, Check Proteus, how video plays, and Make my install link" src="docs/configure.png" width="420">
 
-Paste both, and press **Check Proteus**. It answers `Proteus is ready: it took the secret and reached MovieBox.`
-Pick how video plays, press **Make my install link**, then **Install in Stremio**.
+```
+Proteus is ready: it took the secret and reached MovieBox.
+```
+
+Choose how video plays, press **Make my install link**, then **Install in Stremio**. For AIOStreams, add the link as a
+custom addon; for AIOHub, paste it under **+ Add a source by link**.
 
 The link carries your Proteus details, encrypted, and anyone holding it can play through your Proteus, so keep it to
 yourself. To change something later, open **Configure** on Pithos in Stremio.
 
-## Run your own Pithos
+## How video plays
 
-On Cloudflare Workers:
+**Through your Proteus** plays in every app, Stremio included. The video streams through the computer running Proteus
+as you watch: each part passes on as it arrives, and none of it is kept. Away from that computer’s network, its upload
+speed sets the quality you can play.
+
+```mermaid
+flowchart LR
+  app[Your app] --> proteus[Proteus] --> cdn[MovieBox]
+```
+
+**Straight from MovieBox** leaves that computer’s connection free. It plays in apps that send the Referer header
+MovieBox asks for, such as Odin.
+
+```mermaid
+flowchart LR
+  app[Odin] -- Referer --> cdn[MovieBox]
+```
+
+## Run Pithos on your own computer
+
+There, Pithos asks MovieBox itself, so you need no Proteus to play **Straight from MovieBox**:
 
     git clone https://github.com/miraclx/pithos && cd pithos
-    npx wrangler deploy
-    openssl rand -base64 32 | npx wrangler secret put CONFIG_KEY
-
-Then open `https://pithos.<your-subdomain>.workers.dev/configure`. `CONFIG_KEY` encrypts every install link, so
-set it once: a new key turns every existing link off.
-
-On a computer outside Cloudflare, Pithos reaches MovieBox itself, and **Straight from MovieBox** needs no Proteus:
-
     CONFIG_KEY='a long random string you keep' node server.js
 
 ```
 Pithos on http://127.0.0.1:8788
 ```
 
-It answers on that computer only; `PORT` changes the port.
+Open `http://127.0.0.1:8788/configure`, leave the Proteus fields blank, and make your link. Add a Proteus only to play
+through it. Pithos answers on that computer only; `PORT` changes the port.
 
-## Reference
+## Run your own Pithos on Cloudflare
 
-| Path | Serves |
-| ---- | ------ |
-| `/` | the landing page: what Pithos is, and Set it up (`public/index.html`, served without running the Worker) |
-| `/configure` | the setup page |
-| `/manifest.json` | a manifest that sends Stremio to setup |
-| `/c/<link>/manifest.json` | your addon |
-| `/c/<link>/configure` | setup, filled in from your link |
-| `/healthz` | `ok` |
+    git clone https://github.com/miraclx/pithos && cd pithos
+    npx wrangler deploy
+    openssl rand -base64 32 | npx wrangler secret put CONFIG_KEY
 
-- **The link** is your Proteus URL, secret and video choice, sealed with AES-256-GCM under SHA-256 of `CONFIG_KEY`.
-- **Each lookup** is a Proteus link signed for one MovieBox URL, its method and its headers, good for five minutes.
-- **Each video link** is signed for one file, `GET` and `HEAD` only, good for a day. Stremio asks for fresh ones
-  when you open a title. An HLS or DASH video is signed for the folder its manifest sits in, so the manifest and each
-  segment beside it come through the same link, and Proteus rewrites any entry that points outside that folder. A
-  Proteus before v0.3.0 gets the HLS playlist's own link with each entry signed by Proteus, and no DASH; Pithos asks
-  each Proteus which it is once an hour.
-- **Stream responses** carry a `Server-Timing` header with the time each lookup stage took.
+Then open `https://pithos.<your-subdomain>.workers.dev/configure`. `CONFIG_KEY` encrypts every install link, so set it
+once: a new key turns every existing link off.
 
 ## Know when MovieBox changes
 
@@ -98,8 +85,8 @@ The same check runs from any computer:
 
     npm run live
 
-It follows each title from Stremio's name for it to the first bytes of its video, and checks that the video is the
-title itself, not the short stand-in clip MovieBox sometimes sends:
+It follows each title from Stremio’s name for it to the first bytes of its video, and checks that the video is the
+title itself, and not the short stand-in clip MovieBox sometimes sends:
 
 ```
 Elf (movie tt0319343), 3.4 s
@@ -112,16 +99,37 @@ Elf (movie tt0319343), 3.4 s
 ```
 
 When a step breaks, it names that step and what MovieBox answered. When MovieBox turns away the network the check runs
-from, it says that instead, since MovieBox itself has not changed. MovieBox turns away some regions, GitHub's among
-them, so to check from there it goes through your Proteus, the way Pithos does in relay mode:
+from, it says so, since MovieBox itself has not changed. MovieBox turns away some regions, GitHub’s among them, so the
+check can ask through your Proteus, the way Pithos on Cloudflare does:
 
     PROTEUS_URL=https://proteus.example.opentunnel.xyz PROTEUS_SECRET=... npm run live
 
-GitHub's run reads those two from the repository's secrets.
+GitHub’s run reads those two from the repository’s secrets.
+
+## Reference
+
+| Path | Serves |
+| ---- | ------ |
+| `/` | the landing page (`public/index.html`, served without running the Worker) |
+| `/configure` | the setup page |
+| `/manifest.json` | a manifest that sends Stremio to setup |
+| `/c/<link>/manifest.json` | your addon |
+| `/c/<link>/configure` | setup, filled in from your link |
+| `/healthz` | `ok` |
+
+- **The link** is your Proteus URL, secret and video choice, sealed with AES-256-GCM under SHA-256 of `CONFIG_KEY`.
+- **Each lookup** through Proteus is a link signed for one MovieBox URL, its method and its headers, good for five
+  minutes.
+- **Each video link** through Proteus is signed for one file, `GET` and `HEAD` only, good for a day. Stremio asks for
+  fresh ones when you open a title. An HLS or DASH video is signed for the folder its manifest sits in, so the manifest
+  and each segment beside it come through the same link, and Proteus rewrites any entry that points outside that
+  folder. A Proteus before v0.3.0 gets the HLS playlist’s own link with each entry signed by Proteus, and no DASH;
+  Pithos asks each Proteus which it is once an hour.
+- **Stream responses** carry a `Server-Timing` header with the time each lookup stage took.
 
 ## Contributing
 
-Issues and PRs welcome. Before a change: `npm test` (no install needed, Node 20 or newer).
+Issues and pull requests welcome. Before a change, run `npm test` (no install needed, Node 20 or newer).
 
 ## License
 

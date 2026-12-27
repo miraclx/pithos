@@ -1,6 +1,7 @@
 /* Pithos: a Stremio stream addon for MovieBox.
-   Each install link carries its own encrypted Proteus details. Lookups go through that Proteus (MovieBox turns away
-   Cloudflare), and video either plays through it (relay) or straight from the MovieBox CDN with a Referer hint (direct). */
+   Each install link carries its own encrypted settings. On Cloudflare, which MovieBox turns away, lookups go through the
+   link's Proteus; elsewhere Pithos asks MovieBox itself. Video plays through Proteus (relay) or straight from the MovieBox
+   CDN with a Referer hint (direct). */
 
 const MANIFEST = {
   id: 'org.aiohub.pithos',
@@ -694,15 +695,19 @@ p code {display: inline; padding: 1px 5px; border-radius: 5px} footer {display: 
 
 function renderConfigure(env, {values = {}, message = '', status = 200, keepToken = ''} = {}) {
   const relayUrl = typeof values.relayUrl === 'string' ? values.relayUrl : '';
-  const mode = values.videoMode === 'direct' ? 'direct' : 'relay';
+  // Outside Cloudflare, Pithos reaches MovieBox itself, so a new link starts on Straight from MovieBox there.
+  const mode = values.videoMode === 'direct' || (values.videoMode === undefined && !hostNeedsRelay()) ? 'direct' : 'relay';
   const result = message ? `<p class="warn" role="alert">${escapeHtml(message)}</p>` : '';
   const noKey = !env?.CONFIG_KEY ? '<p class="warn">This Pithos has no <code>CONFIG_KEY</code> yet, so it cannot make install links. Its owner sets one with <code>npx wrangler secret put CONFIG_KEY</code>.</p>' : '';
-  const optional = hostNeedsRelay() ? '' : '<p class="muted">This Pithos runs outside Cloudflare, so it can reach MovieBox itself: leave both blank and pick <b>Straight from MovieBox</b>.</p>';
+  const lead = hostNeedsRelay()
+    ? 'This Pithos runs on Cloudflare, and MovieBox turns Cloudflare away, so it asks MovieBox through Proteus on a computer of yours.'
+    : 'This Pithos runs outside Cloudflare and asks MovieBox itself. Add a Proteus only to play video through it.';
+  const optional = hostNeedsRelay() ? '' : '<p class="muted">To play straight from MovieBox, leave both blank.</p>';
   const keepField = keepToken ? `<input type="hidden" name="keep" value="${escapeHtml(keepToken)}">` : '';
   const html = pageHtml('Pithos', `
 <h1>Pithos</h1>
 <p>Watch MovieBox films and series in Stremio.</p>
-<p class="muted">Pithos finds each title on MovieBox through your Proteus, so MovieBox sees the connection of the machine it runs on.</p>
+<p class="muted">${lead}</p>
 ${result}${noKey}
 <form class="card" method="post" action="/configure" id="configure-form">
   <h2>Your Proteus</h2>
@@ -717,8 +722,8 @@ ${result}${noKey}
   <div id="relay-status" class="status" role="status" aria-live="polite"></div>
   <fieldset>
     <legend>How video plays</legend>
-    <label class="choice"><input type="radio" name="videoMode" value="relay"${mode === 'relay' ? ' checked' : ''}><span>Through your Proteus<small>Plays in every app. Video goes through your Proteus machine’s upload.</small></span></label>
-    <label class="choice"><input type="radio" name="videoMode" value="direct"${mode === 'direct' ? ' checked' : ''}><span>Straight from MovieBox<small>Spares your upload. Plays in apps that send the Referer header MovieBox’s CDN asks for, such as Odin.</small></span></label>
+    <label class="choice"><input type="radio" name="videoMode" value="relay"${mode === 'relay' ? ' checked' : ''}><span>Through your Proteus<small>Plays in every app. Video streams through your Proteus computer, so away from home its upload speed sets the quality.</small></span></label>
+    <label class="choice"><input type="radio" name="videoMode" value="direct"${mode === 'direct' ? ' checked' : ''}><span>Straight from MovieBox<small>Video comes to your app from MovieBox itself. Plays in apps that send the Referer header MovieBox asks for, such as Odin.</small></span></label>
   </fieldset>
   <div class="actions"><button class="primary" type="submit">Make my install link</button></div>
 </form>
@@ -738,11 +743,11 @@ ${result}${noKey}
 </script>`);
   return new Response(html, {status, headers: {'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store'}});
 }
-function renderInstalled(manifestUrl) {
+function renderInstalled(manifestUrl, viaProteus) {
   const url = new URL(manifestUrl), stremio = `stremio://${url.host}${url.pathname}${url.search}`;
   return new Response(pageHtml('Your Pithos link', `
 <h1>Your install link is ready</h1>
-<p>Install it in Stremio, or paste it into any app that takes addon links. Keep it to yourself: it carries your Proteus details, encrypted.</p>
+<p>Install it in Stremio, or paste it into any app that takes addon links, such as AIOStreams or AIOHub.${viaProteus ? ' Keep it to yourself: it carries your Proteus details, encrypted.' : ''}</p>
 <div class="card"><code id="install-url">${escapeHtml(manifestUrl)}</code>
 <div class="actions"><a class="button primary" href="${escapeHtml(stremio)}">Install in Stremio</a><button id="copy-link" type="button">Copy link</button><span id="copy-status" class="muted" role="status"></span></div></div>
 <p class="muted">To change your Proteus or how video plays, open <b>Configure</b> on Pithos in Stremio, or <a href="/configure">make a new link</a>.</p>
@@ -797,14 +802,14 @@ async function configureInstall(request, env, origin) {
   const clean = cleanConfig({relayUrl, relaySecret, videoMode}, {requireRelay: hostNeedsRelay()});
   if (!clean) {
     const message = relayUrl && !cleanUrl ? 'Enter the https URL Proteus printed.'
-      : !relayUrl && !relaySecret ? 'Add your Proteus URL and secret. Pithos finds titles on MovieBox through them.'
+      : !relayUrl && !relaySecret ? (hostNeedsRelay() ? 'Add your Proteus URL and secret. This Pithos asks MovieBox through them.' : 'To play through Proteus, add its URL and secret. To play straight from MovieBox, pick that instead.')
       : !relayUrl || !relaySecret ? 'Add both the Proteus URL and its secret.'
       : 'Check the Proteus secret: paste it exactly as Proteus printed it.';
     return renderConfigure(env, {status: 400, message, values: {relayUrl, videoMode}, keepToken: /^[A-Za-z0-9_-]+$/.test(keepToken) ? keepToken : ''});
   }
   let token;
   try {token = await sealConfig(env, clean);} catch {return renderConfigure(env, {status: 500, message: 'Pithos could not make the link. Try again.', values: {relayUrl, videoMode}});}
-  return renderInstalled(`${origin}/c/${token}/manifest.json`);
+  return renderInstalled(`${origin}/c/${token}/manifest.json`, !!clean.relayUrl);
 }
 async function handleRequest(request, env = {}) {
   const method = request.method.toUpperCase();

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Pithos: MovieBox in Stremio</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<meta name="description" content="Watch MovieBox films and series in Stremio, or in any app through AIOStreams, looked up through your own Proteus.">
+<meta name="description" content="Watch MovieBox films and series in Stremio, AIOStreams or AIOHub. Open a title and Pithos lists MovieBox’s copies of it, one per quality.">
 <!-- The landing page. A static file (wrangler.jsonc, assets), so a visit here never runs the Worker. Its colours are the setup
      page's (src/index.js, pageHtml). -->
 <style>
@@ -46,29 +46,29 @@ footer a:hover {color: var(--text)}
 <body>
 <main>
   <h1>Pithos</h1>
-  <p class="lead">Watch MovieBox films and series in Stremio, or in any app through AIOStreams.</p>
-  <p class="muted">Open a title and Pithos lists its MovieBox streams, one per quality, beside the rest. It finds each one through your own Proteus, so MovieBox sees your own connection.</p>
+  <p class="lead">Watch MovieBox films and series in Stremio.</p>
+  <p class="muted">Open a title, and Pithos lists MovieBox’s copies of it, one per quality, beside your other streams. It works anywhere that takes an addon link: Stremio, AIOStreams, or a hub on <a href="https://github.com/miraclx/aiohub">AIOHub</a>.</p>
   <div class="actions">
     <a class="button primary" href="/configure">Set it up</a>
     <a class="button" href="https://github.com/miraclx/pithos"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>Pithos on GitHub</a>
   </div>
 
   <section class="card" aria-labelledby="how">
-    <h2 id="how">How it works</h2>
+    <h2 id="how">Set it up</h2>
     <ol class="steps">
       <li><div>
-        <h3>Start Proteus on your own computer</h3>
-        <p class="muted">Any computer MovieBox answers. <a href="https://github.com/miraclx/proteus">Proteus</a> prints a URL and a secret.</p>
+        <h3>Start Proteus on a computer of yours</h3>
+        <p class="muted">This Pithos runs on Cloudflare, and MovieBox turns Cloudflare away, so it asks MovieBox through <a href="https://github.com/miraclx/proteus">Proteus</a> there. Any computer MovieBox answers will do. Proteus prints a URL and a secret.</p>
         <pre><code>cargo install --git https://github.com/miraclx/proteus
 proteus</code></pre>
       </div></li>
       <li><div>
         <h3>Make your install link</h3>
-        <p class="muted">Paste the URL and secret on the setup page, check them, and pick how video plays.</p>
+        <p class="muted">Paste the URL and secret on the setup page, press <b>Check Proteus</b>, and choose how video plays.</p>
       </div></li>
       <li><div>
         <h3>Install it</h3>
-        <p class="muted">Press <b>Install in Stremio</b>, or add the link to AIOStreams as a custom addon. MovieBox’s streams show beside your others.</p>
+        <p class="muted">Press <b>Install in Stremio</b>. For AIOStreams, add the link as a custom addon; for AIOHub, paste it under <b>+ Add a source by link</b>.</p>
       </div></li>
     </ol>
   </section>
@@ -77,12 +77,12 @@ proteus</code></pre>
     <h2 id="need">What you need</h2>
     <ul class="needs">
       <li>A computer MovieBox answers, to run Proteus. A build for macOS or Linux is on <a href="https://github.com/miraclx/proteus/releases">its releases page</a>.</li>
-      <li>Stremio, or any app that takes addon links, directly or through AIOStreams.</li>
+      <li>Stremio, AIOStreams, AIOHub, or any other app that takes addon links.</li>
     </ul>
-    <p class="muted">Running Pithos on a computer of your own instead? It asks MovieBox itself there, so you can skip Proteus: <a href="https://github.com/miraclx/pithos#run-your-own-pithos">run your own Pithos</a>.</p>
+    <p class="muted">Pithos on your own computer asks MovieBox itself, so it plays straight from MovieBox with no Proteus: <a href="https://github.com/miraclx/pithos#run-pithos-on-your-own-computer">run Pithos on your own computer</a>.</p>
     <div class="ways">
-      <div><b>Through your Proteus</b><span class="muted">Plays in every app. Video goes through your Proteus computer’s upload.</span></div>
-      <div><b>Straight from MovieBox</b><span class="muted">Spares your upload. Plays in apps that send the Referer header MovieBox asks for, such as Odin.</span></div>
+      <div><b>Through your Proteus</b><span class="muted">Plays in every app. Video streams through your Proteus computer as you watch, and none of it is kept. Away from home, its upload speed sets the quality.</span></div>
+      <div><b>Straight from MovieBox</b><span class="muted">Video comes to your app from MovieBox itself, leaving your computer’s connection free. Plays in apps that send the Referer header MovieBox asks for, such as Odin.</span></div>
     </div>
     <p class="muted">Your install link carries your Proteus details, encrypted. Anyone holding it can play through your Proteus, so keep it to yourself.</p>
     <div class="actions"><a class="button primary" href="/configure">Set it up</a></div>
@@ -91,7 +91,7 @@ proteus</code></pre>
   <footer>
     <a href="https://github.com/miraclx/pithos">Pithos on GitHub</a>
     <a href="https://github.com/miraclx/proteus">Proteus on GitHub</a>
-    <a href="https://github.com/miraclx/pithos#run-your-own-pithos">Run your own</a>
+    <a href="https://github.com/miraclx/pithos#run-pithos-on-your-own-computer">Run your own</a>
   </footer>
 </main>
 </body>
