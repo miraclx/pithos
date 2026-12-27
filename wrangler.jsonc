@@ -4,5 +4,8 @@
   "main": "src/index.js",
   "compatibility_date": "2026-12-22",
   "workers_dev": true,
+  // The landing page (public/index.html) is a static file, served at / before the Worker would run: a visit costs no Worker
+  // request. Every other path (/configure, /manifest.json, /c/..., /healthz) has no file, so it goes on to the Worker.
+  "assets": {"directory": "./public"},
   "observability": {"enabled": true}
 }

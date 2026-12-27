@@ -676,7 +676,7 @@ const json = (status, body, more = {}) => new Response(JSON.stringify(body), {st
 const manifestFor = (setupOnly) => setupOnly ? {...MANIFEST, behaviorHints: {configurable: true, configurationRequired: true}} : MANIFEST;
 const escapeHtml = (value) => String(value).replace(/[&<>"']/g, ch => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[ch]));
 const pageHtml = (title, body) => `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
 :root {color-scheme: light dark; --bg: #0d0e12; --card: #171922; --line: #2a2e3d; --text: #eef0f6; --muted: #9aa1b5; --accent: #7c9cff; --ok: #6fd39b; --bad: #ff8a8a; --btn: #24283a; --field: #10121a;}
 @media (prefers-color-scheme: light) {:root {--bg: #f5f6fa; --card: #fff; --line: #dde1ea; --text: #181b24; --muted: #5f677c; --accent: #365fd6; --ok: #197a4c; --bad: #b32626; --btn: #eef1f7; --field: #fff;}}
@@ -687,8 +687,10 @@ label {display: block; font-weight: 600; font-size: 14px; margin: 12px 0 5px} in
 fieldset {border: 0; padding: 0; margin: 16px 0 0} legend {font-weight: 600; font-size: 14px; margin-bottom: 8px} .choice {display: flex; gap: 9px; align-items: flex-start; font-weight: 400; margin: 8px 0; padding: 0} .choice input {margin-top: 4px} .choice span {font-size: 14px} .choice small {display: block; color: var(--muted)}
 .actions {display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 18px} button, .button {display: inline-flex; align-items: center; justify-content: center; padding: 10px 15px; border-radius: 9px; border: 1px solid var(--line); background: var(--btn); color: var(--text); font: inherit; font-size: 14px; font-weight: 600; text-decoration: none; cursor: pointer}
 button.primary, .button.primary {background: var(--accent); border-color: var(--accent); color: #fff} button:disabled {opacity: .55; cursor: default} code, .code {display: block; overflow-wrap: anywhere; padding: 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--field); font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace}
-p code {display: inline; padding: 1px 5px; border-radius: 5px} .status {min-height: 22px; margin-top: 10px; font-size: 14px; color: var(--muted)} .status.ok {color: var(--ok)} .status.bad {color: var(--bad)} .warn {color: var(--bad); font-size: 14px} a {color: var(--accent)}
-</style></head><body><main>${body}</main></body></html>`;
+p code {display: inline; padding: 1px 5px; border-radius: 5px} footer {display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--line)} footer a {color: var(--muted); font-size: 14px; font-weight: 600; text-decoration: none} footer a:hover {color: var(--text)}
+.status {min-height: 22px; margin-top: 10px; font-size: 14px; color: var(--muted)} .status.ok {color: var(--ok)} .status.bad {color: var(--bad)} .warn {color: var(--bad); font-size: 14px} a {color: var(--accent)}
+</style></head><body><main>${body}
+<footer><a href="/">About Pithos</a><a href="https://github.com/miraclx/pithos">Pithos on GitHub</a><a href="https://github.com/miraclx/proteus">Proteus on GitHub</a></footer></main></body></html>`;
 
 function renderConfigure(env, {values = {}, message = '', status = 200, keepToken = ''} = {}) {
   const relayUrl = typeof values.relayUrl === 'string' ? values.relayUrl : '';
@@ -820,6 +822,7 @@ async function handleRequest(request, env = {}) {
   }
   if (method !== 'GET' && method !== 'HEAD') return json(405, {error: 'Method not allowed'});
 
+  // The landing page is public/index.html, served before the Worker runs (wrangler.jsonc, assets; server.js). Without it, setup.
   if (path === '' || path === '/') return new Response(null, {status: 302, headers: {location: '/configure'}});
   if (path === '/healthz') return new Response('ok', {status: 200, headers: {'content-type': 'text/plain', ...cors}});
   // The shared manifest only asks for setup: Stremio sees configurationRequired and opens /configure. It serves no streams.

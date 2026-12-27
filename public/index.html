@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pithos: MovieBox in Stremio</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<meta name="description" content="Watch MovieBox films and series in Stremio, or in any app through AIOStreams, looked up through your own Proteus.">
+<!-- The landing page. A static file (wrangler.jsonc, assets), so a visit here never runs the Worker. Its colours are the setup
+     page's (src/index.js, pageHtml). -->
+<style>
+:root {color-scheme: light dark; --bg: #0d0e12; --card: #171922; --line: #2a2e3d; --text: #eef0f6; --muted: #9aa1b5; --accent: #7c9cff; --btn: #24283a; --field: #10121a;}
+@media (prefers-color-scheme: light) {:root {--bg: #f5f6fa; --card: #fff; --line: #dde1ea; --text: #181b24; --muted: #5f677c; --accent: #365fd6; --btn: #eef1f7; --field: #fff;}}
+* {box-sizing: border-box}
+body {margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, -apple-system, Segoe UI, sans-serif}
+main {max-width: 760px; margin: 0 auto; padding: 40px 20px 48px}
+h1 {font-size: clamp(36px, 9vw, 48px); line-height: 1.05; letter-spacing: -0.02em; margin: 0 0 12px}
+h2 {font-size: 21px; margin: 0 0 10px}
+p {margin: 8px 0}
+a {color: var(--accent)}
+.lead {font-size: 19px; margin: 0 0 6px}
+.muted {color: var(--muted); font-size: 14px}
+.card {background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 20px; margin: 16px 0}
+.actions {display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 20px}
+.button {display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 12px 18px; border-radius: 9px; border: 1px solid var(--line); background: var(--btn); color: var(--text); font-size: 15px; font-weight: 600; text-decoration: none}
+.button.primary {background: var(--accent); border-color: var(--accent); color: #fff}
+.button svg {width: 16px; height: 16px}
+code {padding: 1px 5px; border-radius: 5px; border: 1px solid var(--line); background: var(--field); font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace}
+pre {margin: 10px 0 0; overflow-x: auto; padding: 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--field); font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace}
+pre code {padding: 0; border: 0; background: none}
+ol.steps {list-style: none; counter-reset: step; padding: 0; margin: 0; display: grid; gap: 18px}
+ol.steps > li {counter-increment: step; display: grid; grid-template-columns: 30px minmax(0, 1fr); column-gap: 12px}
+ol.steps > li::before {content: counter(step); width: 30px; height: 30px; border-radius: 50%; background: var(--btn); border: 1px solid var(--line); display: grid; place-items: center; font-weight: 700; font-size: 14px}
+ol.steps h3 {font-size: 16px; margin: 3px 0 2px}
+ol.steps p {margin: 2px 0}
+ul.needs {margin: 0; padding-left: 20px} ul.needs li {margin: 6px 0}
+.ways {display: grid; gap: 12px; margin-top: 12px}
+.ways > div {border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px}
+.ways b {display: block}
+@media (min-width: 640px) {.ways {grid-template-columns: 1fr 1fr}}
+footer {display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 28px; padding-top: 18px; border-top: 1px solid var(--line)}
+footer a {color: var(--muted); font-size: 14px; font-weight: 600; text-decoration: none}
+footer a:hover {color: var(--text)}
+</style>
+</head>
+<body>
+<main>
+  <h1>Pithos</h1>
+  <p class="lead">Watch MovieBox films and series in Stremio, or in any app through AIOStreams.</p>
+  <p class="muted">Open a title and Pithos lists its MovieBox streams, one per quality, beside the rest. It finds each one through your own Proteus, so MovieBox sees a computer of yours.</p>
+  <div class="actions">
+    <a class="button primary" href="/configure">Set it up</a>
+    <a class="button" href="https://github.com/miraclx/pithos"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>Pithos on GitHub</a>
+  </div>
+
+  <section class="card" aria-labelledby="how">
+    <h2 id="how">How it works</h2>
+    <ol class="steps">
+      <li><div>
+        <h3>Start Proteus on a computer of yours</h3>
+        <p class="muted">Any computer MovieBox answers. <a href="https://github.com/miraclx/proteus">Proteus</a> prints a URL and a secret.</p>
+        <pre><code>cargo install --git https://github.com/miraclx/proteus
+proteus</code></pre>
+      </div></li>
+      <li><div>
+        <h3>Make your install link</h3>
+        <p class="muted">Paste the URL and secret on the setup page, check them, and pick how video plays.</p>
+      </div></li>
+      <li><div>
+        <h3>Install it</h3>
+        <p class="muted">Press <b>Install in Stremio</b>, or add the link to AIOStreams as a custom addon. MovieBox’s streams show beside your others.</p>
+      </div></li>
+    </ol>
+  </section>
+
+  <section class="card" aria-labelledby="need">
+    <h2 id="need">What you need</h2>
+    <ul class="needs">
+      <li>A computer MovieBox answers, to run Proteus. A build for macOS or Linux is on <a href="https://github.com/miraclx/proteus/releases">its releases page</a>.</li>
+      <li>Stremio, or any app that takes addon links, directly or through AIOStreams.</li>
+    </ul>
+    <div class="ways">
+      <div><b>Through your Proteus</b><span class="muted">Plays in every app. Video goes through your Proteus computer’s upload.</span></div>
+      <div><b>Straight from MovieBox</b><span class="muted">Spares your upload. Plays in apps that send the Referer header MovieBox asks for, such as Odin.</span></div>
+    </div>
+    <p class="muted">Your install link carries your Proteus details, encrypted. Anyone holding it can play through your Proteus, so keep it to yourself.</p>
+    <div class="actions"><a class="button primary" href="/configure">Set it up</a></div>
+  </section>
+
+  <footer>
+    <a href="https://github.com/miraclx/pithos">Pithos on GitHub</a>
+    <a href="https://github.com/miraclx/proteus">Proteus on GitHub</a>
+    <a href="https://github.com/miraclx/pithos#run-your-own-pithos">Run your own</a>
+  </footer>
+</main>
+</body>
+</html>

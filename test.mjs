@@ -553,4 +553,19 @@ for (const href of ['https://cdn.test/index.m3u8', 'https://cdn.test/a/', 'https
   } finally {globalThis.fetch = realFetch;}
 }
 
+// The landing page: a static file at / that runs no Worker, says where to set up, and links both repositories. No file under
+// public/ may stand in front of a Worker route, and every page the Worker draws links Pithos's own repository.
+{
+  const {readFileSync, readdirSync} = await import('node:fs');
+  const landing = readFileSync(new URL('./public/index.html', import.meta.url), 'utf8');
+  for (const link of ['href="/configure"', 'href="https://github.com/miraclx/pithos"', 'href="https://github.com/miraclx/proteus"']) assert.ok(landing.includes(link), `the landing links ${link}`);
+  const config = JSON.parse(readFileSync(new URL('./wrangler.jsonc', import.meta.url), 'utf8').replace(/^\s*\/\/.*$/gm, ''));
+  assert.equal(config.assets?.directory, './public');
+  assert.ok(!config.assets.run_worker_first, 'the landing is served before the Worker would run');
+  const files = readdirSync(new URL('./public/', import.meta.url), {recursive: true}).map(String);
+  assert.deepEqual(files.filter(file => /^(configure|manifest|c|healthz|stream)(\b|\/|\.)/.test(file)), [], 'no file shadows a Worker route');
+  const page = await (await worker.fetch(new Request('https://pithos.test/configure'), {})).text();
+  assert.ok(page.includes('href="https://github.com/miraclx/pithos"') && page.includes('href="/"'), 'setup links the repository and the landing');
+}
+
 console.log('pithos tests passed');

@@ -71,6 +71,7 @@ It answers on that computer only; `PORT` changes the port.
 
 | Path | Serves |
 | ---- | ------ |
+| `/` | the landing page: what Pithos is, and Set it up (`public/index.html`, served without running the Worker) |
 | `/configure` | the setup page |
 | `/manifest.json` | a manifest that sends Stremio to setup |
 | `/c/<link>/manifest.json` | your addon |

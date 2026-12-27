@@ -1,10 +1,19 @@
 // Run Pithos on a machine outside Cloudflare: CONFIG_KEY=... node server.js. MovieBox answers lookups from here directly.
 import http from 'node:http';
+import {readFileSync} from 'node:fs';
 import worker from './src/index.js';
+
+// The landing page at /, as Cloudflare serves it from public/ (wrangler.jsonc, assets).
+const landing = readFileSync(new URL('./public/index.html', import.meta.url));
 
 const port = Number(process.env.PORT) || 8788, env = {...process.env};
 const server = http.createServer(async (req, res) => {
   try {
+    if ((req.method === 'GET' || req.method === 'HEAD') && new URL(req.url, 'http://x').pathname === '/') {
+      res.writeHead(200, {'content-type': 'text/html; charset=utf-8'});
+      res.end(req.method === 'HEAD' ? undefined : landing);
+      return;
+    }
     const headers = new Headers();
     for (const [name, value] of Object.entries(req.headers)) if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(', ') : value);
     let body;
