@@ -5,18 +5,19 @@
 Watch MovieBox films and series in Stremio. Open a title and Pithos lists its MovieBox streams, one per quality,
 beside the rest.
 
-## Where the video goes
+## How it works
 
-When you open a title, Pithos asks MovieBox which files it has. MovieBox turns away lookups from Cloudflare’s network, so
-Pithos on Cloudflare asks through your Proteus; on a computer of your own it asks MovieBox directly (see
-[Run your own Pithos](#run-your-own-pithos)). That small lookup is all Pithos handles; video never passes through it. You
-pick the video’s path when you make your install link.
+Open a title and Pithos asks MovieBox what it has, then lists each quality as a stream beside the rest. When you set it
+up, you choose how the video reaches you: through your Proteus, or straight from MovieBox.
+
+MovieBox turns away requests from Cloudflare, so the Pithos running there asks through your Proteus. Run Pithos on a
+computer of your own and it asks MovieBox itself ([Run your own Pithos](#run-your-own-pithos)).
 
 **Through your Proteus** plays in every app, Stremio included:
 
 ```mermaid
 flowchart LR
-  player[Your player] --> proteus[Proteus] --> cdn[MovieBox CDN]
+  app[Your app] --> proteus[Proteus] --> cdn[MovieBox CDN]
 ```
 
 The machine running Proteus downloads each video and sends it back up to you. When you watch somewhere else, its
