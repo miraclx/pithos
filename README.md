@@ -20,8 +20,8 @@ flowchart LR
   app[Your app] --> proteus[Proteus] --> cdn[MovieBox CDN]
 ```
 
-The machine running Proteus downloads each video and sends it back up to you. When you watch somewhere else, its
-upload speed sets the quality you can play.
+The video streams through the computer running Proteus as you watch: it passes each part on as it arrives and keeps
+nothing. Away from that computer’s network, its upload speed sets the quality you can play.
 
 **Straight from MovieBox** keeps that machine’s connection free. It plays in apps that send the Referer header
 MovieBox asks for, such as Odin:
