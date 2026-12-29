@@ -5,7 +5,7 @@
 
 const MANIFEST = {
   id: 'org.aiohub.pithos',
-  version: '1.4.0',
+  version: '1.4.1',
   name: 'Pithos',
   description: 'MovieBox streams for Stremio.',
   resources: ['stream'],
@@ -44,9 +44,9 @@ const STAND_IN = /aoneroom\.com\/other\/|\/notice\.mp4|80da52722ee7de7a4303290af
 export const isStandIn = (entry, url) => STAND_IN.test(url) || (Number(entry.duration) > 0 && Number(entry.duration) < 120);
 const TOKEN_MS = 10 * 60 * 1000, DOMAIN_MS = 60 * 60 * 1000;
 const WAIT = 7000;
-// The whole stream request, error stream included, answers inside 15 s, a common addon timeout in Stremio
-// clients and aggregators: 12 s of lookups, then up to 2 s to ask Proteus what went wrong.
-const BUDGET = 12000, PROBE = 2000, LEAST = 300;
+// The whole stream request, error stream included, answers inside 15 s (ANSWER), a common addon timeout in Stremio
+// clients and aggregators: 12 s of lookups, then, only when no call reached Proteus, 2 to 5 s to ask whether it is up.
+const BUDGET = 12000, ANSWER = 15000, PROBE = 2000, PROBE_MOST = 5000, LEAST = 300;
 const CACHE_MS = 5 * 60 * 1000, CACHE_MOST = 200;
 /* Map.set with a size bound: the stream cache is keyed per install link, and anyone can make links. */
 const keep = (map, key, value) => {
@@ -175,6 +175,8 @@ export const configContext = (config, cacheKey, setupUrl) => ({
   cacheKey, setupUrl, videoMode: config.videoMode, deadline: Date.now() + BUDGET,
   relay: config.relayUrl ? {url: config.relayUrl, secret: config.relaySecret} : null,
   trouble: '', late: false, // what went wrong on the way, for the error stream
+  heard: false, // whether Proteus itself answered any call this request: then it is up, whatever failed after
+  answerBy: Date.now() + ANSWER,
 });
 /* Milliseconds this call may take: its own timeout, cut to what is left of the request's budget. */
 const timeLeft = (ctx, want) => Math.min(want, (ctx.deadline ?? Infinity) - Date.now());
@@ -191,6 +193,12 @@ export async function signCapability(secret, claim) {
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc(body)));
   return `${body}.${bytesToB64url(sig)}`;
 }
+/* Proteus's own one-line answers (proteus src/main.rs: Denied, upstream_failed, signed_body, method_not_allowed). */
+const PROTEUS_SAYS = new Set(['malformed', 'bad signature', 'bad payload', 'no target', 'expired', 'bad method', 'bad header', 'bad rewrite', 'bad prefix', 'bad path', 'unknown field', 'target not allowed', 'body mismatch', 'body too large', 'body unreadable', 'method not allowed', 'target timed out', 'target unreachable']);
+/* Whether an answer through the relay URL came from Proteus: a success or a JSON body (MovieBox's answer, relayed), or
+   one of Proteus's own refusals. A gateway's error page (a tunnel or proxy in front of a stopped Proteus) is none of
+   these, so it leaves the question to the health probe. */
+const fromProteus = (res, said) => res.status < 400 || /json/i.test(res.headers.get('content-type') ?? '') || PROTEUS_SAYS.has(said);
 /* Fetch a MovieBox URL, through the person's Proteus when they have one. Each signed link allows this exact URL, method,
    headers and (for a body) its SHA-256, for five minutes. Notes a refused secret or an expired claim on ctx. */
 async function relayFetch(ctx, url, {method = 'GET', headers: given, body, timeout = WAIT} = {}) {
@@ -205,13 +213,12 @@ async function relayFetch(ctx, url, {method = 'GET', headers: given, body, timeo
   if (body !== undefined && body !== null) claim.b = await sha256B64url(body);
   const cap = await signCapability(ctx.relay.secret, claim);
   const res = await watched(ctx, url, fetch(`${ctx.relay.url}/s/${cap}`, {method, body, signal}));
-  if (res.status === 403) {
-    const said = (await res.clone().text().catch(() => '')).trim();
-    if (said === 'bad signature') ctx.trouble = 'secret';
-    else if (said === 'expired') ctx.trouble = 'clock';
-  }
+  const said = res.status >= 400 ? (await res.clone().text().catch(() => '')).trim() : '';
+  if (res.status === 403 && said === 'bad signature') ctx.trouble = 'secret';
+  else if (res.status === 403 && said === 'expired') ctx.trouble = 'clock';
   // A Proteus that refuses a header MovieBox now needs (SITE_GATE: a byte outside ASCII) predates sending it.
-  if (res.status === 400 && (await res.clone().text().catch(() => '')).trim() === 'bad header') ctx.trouble = 'update';
+  if (res.status === 400 && said === 'bad header') ctx.trouble = 'update';
+  if (fromProteus(res, said)) ctx.heard = true;
   return res;
 }
 export function hmacMd5B64(key, message) {
@@ -604,11 +611,15 @@ const TROUBLE = {
   slow: 'MovieBox took too long to answer. Open this title again to retry.',
   standin: 'MovieBox is sending a short stand-in clip instead of this title. Try it again later.',
 };
-/* Why a lookup failed: what Proteus said on the way, else whether Proteus is up at all, else MovieBox. */
+/* The health probe's time: what is left of the 15 s answer, less half a second to send it, at least PROBE and at most
+   PROBE_MOST. Proteus's healthz through its tunnel took 1.4 to 4.1 s on 29 Dec 2026, so 2 s alone could call it down. */
+const probeTime = (ctx) => Math.max(PROBE, Math.min(PROBE_MOST, (ctx.answerBy ?? Infinity) - 500 - Date.now()));
+/* Why a lookup failed: what Proteus said on the way; else, when Proteus answered nothing this request, whether it is up
+   at all; else MovieBox. A Proteus that answered any call is up, so what failed is MovieBox. */
 async function troubleOf(ctx) {
   if (ctx.trouble) return ctx.trouble;
-  if (ctx.relay) {
-    const up = await fetch(`${ctx.relay.url}/healthz`, {signal: AbortSignal.timeout(PROBE)})
+  if (ctx.relay && !ctx.heard) {
+    const up = await fetch(`${ctx.relay.url}/healthz`, {signal: AbortSignal.timeout(probeTime(ctx))})
       .then(async res => res.ok && (await res.text()).trim() === 'ok').catch(() => false);
     if (!up) return 'unreachable';
   }

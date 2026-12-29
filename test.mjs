@@ -284,18 +284,39 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
 // When the lookup fails, one stream says why and what to do: Proteus down, secret refused, MovieBox down, out of time.
 {
   const realNow = Date.now, env = {CONFIG_KEY: 'trouble-key'};
-  let mode = 'down', jump = 0, signed = 0;
-  globalThis.fetch = async (url) => {
+  let mode = 'down', jump = 0, signed = 0, probeMs = 0;
+  // Each AbortSignal.timeout's length, so a test can read the one the health probe got.
+  const realTimeout = AbortSignal.timeout, lengths = [];
+  AbortSignal.timeout = (ms) => {lengths.push(ms); return realTimeout.call(AbortSignal, ms);};
+  const after = (ms, signal, value) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(value), ms);
+    signal?.addEventListener('abort', () => {clearTimeout(timer); reject(signal.reason);});
+  });
+  globalThis.fetch = async (url, init = {}) => {
     const href = String(url);
     if (href.includes('/meta/movie/tt55555555.json')) return new Response(JSON.stringify({meta: {name: 'Some Film', releaseInfo: '2026'}}));
     if (href.startsWith('https://home.test/')) {
       if (mode === 'down') throw new TypeError('fetch failed');
-      if (href === 'https://home.test/healthz') return new Response('ok');
+      if (href === 'https://home.test/healthz') {
+        probeMs = lengths.at(-1);
+        // A Proteus whose tunnel is slow (healthz took up to 4.1 s on 29 Dec 2026), or one that never answers.
+        if (mode === 'tunnel') return after(3000, init.signal, new Response('ok'));
+        if (mode === 'hung') return after(60000, init.signal, new Response('ok'));
+        if (mode === 'refused' || mode === 'gateway') throw new TypeError('fetch failed');
+        return new Response('ok');
+      }
+      // No call reaches Proteus: the tunnel drops it. 'hung' also spends the lookups' whole budget.
+      if (mode === 'tunnel') throw new TypeError('fetch failed');
+      if (mode === 'hung') {jump += 13000; throw new TypeError('fetch failed');}
+      // A gateway in front of a stopped Proteus answers with its own error page.
+      if (mode === 'gateway') return new Response('<html>Bad gateway</html>', {status: 502, headers: {'content-type': 'text/html'}});
       const [body, sig] = href.slice('https://home.test/s/'.length).split('.');
       // The TV app's visitor login goes out beside the search; count the MovieBox phone-app lookups the budget cuts.
       if (!JSON.parse(Buffer.from(body, 'base64url').toString()).u.startsWith('https://tv.aoneroom.com')) signed++;
       if (createHmac('sha256', 'home-secret').update(body).digest('base64url') !== sig) return new Response('bad signature', {status: 403});
       if (mode === 'moviebox') return new Response('target unreachable', {status: 502});
+      // Proteus relays MovieBox's refusal.
+      if (mode === 'refused') return new Response(JSON.stringify({code: 403, message: 'invalid request'}), {status: 403, headers: {'content-type': 'application/json'}});
       if (mode === 'old') {
         // Proteus 0.1.0 parses signed header values as visible ASCII only, so it refuses the gate header's no-break space.
         const claim = JSON.parse(Buffer.from(body, 'base64url').toString());
@@ -328,7 +349,22 @@ assert.equal(cleanConfig({relayUrl: 'https://relay.example', videoMode: 'direct'
     mode = 'slow'; signed = 0;
     assert.match(await troubleFor('home-secret'), /took too long/);
     assert.equal(signed, 1, 'the budget cuts the retries short');
-  } finally {globalThis.fetch = realFetch; Date.now = realNow;}
+    // Proteus answered a call, so it is up, even when its health probe then fails: what failed is MovieBox.
+    mode = 'refused'; probeMs = 0;
+    assert.match(await troubleFor('home-secret'), /MovieBox isn’t answering/);
+    assert.equal(probeMs, 0, 'no probe once Proteus has answered');
+    // A gateway's error page is not Proteus answering: the probe decides, and finds it down.
+    mode = 'gateway';
+    assert.match(await troubleFor('home-secret'), /can’t reach your Proteus/);
+    // Nothing reached Proteus and its probe never answers.
+    mode = 'hung';
+    assert.match(await troubleFor('home-secret'), /can’t reach your Proteus/);
+    assert.equal(probeMs, 2000, 'with the lookups’ budget spent, the probe still gets 2 s');
+    // Nothing reached Proteus, but its healthz answers in 3 s: up, so MovieBox is named, not Proteus.
+    mode = 'tunnel';
+    assert.match(await troubleFor('home-secret'), /MovieBox isn’t answering/);
+    assert.equal(probeMs, 5000, 'with time left, the probe gets up to 5 s, inside the 15 s answer');
+  } finally {globalThis.fetch = realFetch; Date.now = realNow; AbortSignal.timeout = realTimeout;}
 }
 
 // Since 25 Dec 2026 the website's play answer holds only MovieBox's 23-second stand-in. Shapes recorded live that day
