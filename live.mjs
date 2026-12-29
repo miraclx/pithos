@@ -11,8 +11,9 @@ import {appendFileSync} from 'node:fs';
 import {configContext, entriesOf, isStandIn, pickCandidate, streamsFor} from './src/index.js';
 
 const TITLES = [
-  {type: 'movie', id: 'tt0319343', label: 'Elf (movie tt0319343)'},
-  {type: 'series', id: 'tt0903747:1:1', label: 'Breaking Bad S1E1 (series tt0903747:1:1)'},
+  // best: the height of the best real file MovieBox had for it (29 Dec 2026), so a quiet fall to lower files is caught.
+  {type: 'movie', id: 'tt0319343', label: 'Elf (movie tt0319343)', best: 2160},
+  {type: 'series', id: 'tt0903747:1:1', label: 'Breaking Bad S1E1 (series tt0903747:1:1)', best: 1080},
 ];
 const DEADLINE = 30000; // Pithos gives a request 12 s; a slow network here is not a broken MovieBox.
 const RETRY_MS = 20000, FILE_MS = 15000, HEAD_BYTES = 256 * 1024, SMALLEST = 10 * 1024 * 1024;
@@ -21,9 +22,10 @@ const VERDICT = {
   standin: 'MovieBox sent a stand-in clip instead of the title.',
   blocked: 'MovieBox refused this network or its region, not the request: run it from another network, or through a Proteus (PROTEUS_URL, PROTEUS_SECRET), to tell.',
   unreachable: 'MovieBox did not answer from here in time: it is down, or it drops this network.',
+  lower: 'MovieBox gave a lower best quality than it had: Pithos may be asking it the wrong way, or MovieBox took the better files away.',
   elsewhere: 'Cinemeta, which names the title for Pithos, failed. MovieBox was not reached.',
 };
-const SERIOUS = new Set(['changed', 'standin']);
+const SERIOUS = new Set(['changed', 'standin', 'lower']);
 const RELAY = process.env.PROTEUS_URL && process.env.PROTEUS_SECRET ? {relayUrl: process.env.PROTEUS_URL.replace(/\/+$/, ''), relaySecret: process.env.PROTEUS_SECRET} : null;
 
 const clean = (value, most = 90) => String(value ?? '').replace(/https?:\/\/\S+/g, '<link>').replace(/\s+/g, ' ').trim().slice(0, most);
@@ -158,7 +160,7 @@ async function checkFile(stream) {
 }
 
 /* One run of the flow for one title: each step's line, and the first that broke. */
-async function attempt({type, id}, round) {
+async function attempt({type, id, best}, round) {
   const events = [], timings = [], steps = [];
   const ctx = configContext(RELAY ? {videoMode: 'relay', ...RELAY} : {videoMode: 'direct'}, `live:${round}:${type}:${id}`, 'https://pithos.invalid/configure');
   ctx.deadline = Date.now() + DEADLINE;
@@ -216,6 +218,10 @@ async function attempt({type, id}, round) {
   const file = await checkFile(playable[0]);
   if (!file.ok) return broke('file', file.said, file.verdict);
   done('file', file.said);
+  // Several labels can name one file, and Pithos keeps each file at its lowest, so the top label is a real file's.
+  const top = Number(/(\d{3,4})p/.exec(playable[0].title ?? '')?.[1] ?? 0);
+  if (best && top < best) return broke('quality', `the best file is ${top ? `${top}p` : 'unlabelled'}; MovieBox had ${best}p`, 'lower');
+  if (best) done('quality', `${top}p, as before`);
   return {steps, ms};
 }
 

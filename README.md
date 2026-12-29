@@ -86,7 +86,8 @@ The same check runs from any computer:
     npm run live
 
 It follows each title from Stremio’s name for it to the first bytes of its video, and checks that the video is the
-title itself, and not the short stand-in clip MovieBox sometimes sends:
+title itself, and not the short stand-in clip MovieBox sometimes sends. It also fails when a title’s best file falls
+below the best MovieBox has had for it:
 
 ```
 Elf (movie tt0319343), 3.4 s
@@ -96,6 +97,7 @@ Elf (movie tt0319343), 3.4 s
   ok    subject  "Elf", subject 5818215316253462312, page 4eQykofuNV6
   ok    play     website: 0 files, 1 stand-in; TV app: 5 files; Pithos lists 5
   ok    file     2160p · MP4 · H264: 206 video/mp4, 4348 MB, MP4, 1h36m, from bcdnt.hakunaymatata.com
+  ok    quality  2160p, as before
 ```
 
 When a step breaks, it names that step and what MovieBox answered. When MovieBox turns away the network the check runs
