@@ -5,7 +5,7 @@
 
 const MANIFEST = {
   id: 'org.aiohub.pithos',
-  version: '1.3.0',
+  version: '1.4.0',
   name: 'Pithos',
   description: 'MovieBox streams for Stremio.',
   resources: ['stream'],
@@ -32,8 +32,10 @@ const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KH
 const PACKAGE = {package_name: 'com.community.mbox.in', version_name: '4.0.03.0920.03', version_code: 50020130};
 /* Since 25 Dec 2026 (between 02:25 and 11:00 UTC) the phone app's play-info and the website's /subject/play answer
    every title with one 23-second stand-in clip (/other/2026/10/10/80da5272….mp4). The TV app's API still lists the
-   real files (360p and 480p H.264 when checked), as hxreborn/morphe-patches found on 24 Dec (TvFiles). It takes the
-   phone app's signature with a TV app identity and an anonymous visitor token. */
+   real files, as hxreborn/morphe-patches found on 24 Dec (TvFiles). It takes the phone app's signature with a TV app
+   identity and an anonymous visitor token. Its play-info/v2 gives 360p and 480p alone (its higher labels name the 480p
+   file); its first play-info, without /v2, gives a file of its own at each quality, up to 2160p (29 Dec, read from each
+   file's own header: Elf 1920×1080 and 3840×2160, Breaking Bad S1E1 1280×720 and 1920×1080). */
 const TV_HOST = 'https://tv.aoneroom.com';
 const TV_PACKAGE = {package_name: 'com.community.mbox.tv', version_code: 50040023};
 const TV_UA = 'Dalvik/2.1.0 (Linux; U; Android 11; BRAVIA 4K VH2 Build/RP1A.200720.011)';
@@ -345,11 +347,22 @@ async function tvToken(ctx, force = false) {
   const token = got.status === 200 ? got.json?.data?.token : null;
   return typeof token === 'string' && token ? sharedPut('tv-token', token, TOKEN_MS) : null;
 }
-/* The TV app's files for one title or episode as play data, or null when the call failed. Several qualities can name one
-   file (Elf's 480p to 2160p were the same 480p file on 25 Dec), so each file keeps its lowest label. */
+/* The TV app's files for one title or episode as play data, or null when both calls failed: its first play-info, which
+   has every quality as a file of its own (up to 2160p), else play-info/v2 (360p and 480p). Several qualities can name one
+   file (v2 named Elf's 480p to 2160p by the same 480p file on 25 Dec), so each file keeps its lowest label. */
+const TV_PLAY_PATHS = ['/wefeed-tv-bff/subject/play-info', '/wefeed-tv-bff/subject/play-info/v2'];
 async function tvPlay(ctx, subjectId, season, episode, token) {
+  let said = null;  // a stand-in answer, kept so the caller can say MovieBox sent one
+  for (const path of TV_PLAY_PATHS) {
+    const got = await tvPlayAt(ctx, path, subjectId, season, episode, token).catch(() => null);
+    if (got && got.streams.some(entry => !isStandIn(entry, String(entry.url ?? '')))) return got;
+    said ??= got;
+  }
+  return said;
+}
+async function tvPlayAt(ctx, path, subjectId, season, episode, token) {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const got = await mobileRequest(ctx, TV_HOST, '/wefeed-tv-bff/subject/play-info/v2', {params: {subjectId, se: season, ep: episode}, token, tv: true});
+    const got = await mobileRequest(ctx, TV_HOST, path, {params: {subjectId, se: season, ep: episode}, token, tv: true});
     if ((got.status === 401 || got.status === 407 || got.status === 441) && attempt === 0) {token = await tvToken(ctx, true).catch(() => null); continue;}
     if (got.status !== 200 || !got.json) return null;
     const height = (file) => Number(/(\d{3,4})/.exec(String(file?.resolution ?? ''))?.[1] ?? 0);
@@ -653,7 +666,7 @@ export async function streamsFor(ctx, type, rawId, timings = []) {
   const referer = `${domain}/spa/videoPlayPage/movies/${detailPath}?id=${subjectId}&type=/movie/detail&detailSe=${isSeries ? season : 0}&detailEp=${isSeries ? episode : 0}&lang=en`;
   const qs = `subjectId=${encodeURIComponent(subjectId)}&se=${season}&ep=${episode}&detailPath=${encodeURIComponent(detailPath)}&host=${SITE_HOST}`;
   // The website and the TV app side by side: the website gave up to 2160p until it turned to stand-ins on 25 Dec, the TV
-  // app gives 360p and 480p. Whichever has the real film plays; null is a call that failed.
+  // app gives up to 2160p too (tvPlay). Whichever has the real film plays; null is a call that failed.
   const tvAuth = await tvLogin;
   const [play, tv] = await Promise.all([
     timed('play', () => webGet(ctx, `/subject/play?${qs}`, {token, referer}).catch(() => null)),

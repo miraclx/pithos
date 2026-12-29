@@ -339,9 +339,16 @@ const TV_PLAY = {code: 0, message: 'ok', data: {title: 'Mock Film', streams: [],
   {url: 'https://tvcdn.test/resource/main.mp4?sign=y&t=1', duration: 5803, resolution: '1080p', codec: 'h264', linkType: 'OutsideUrl', se: 0, ep: 0, resourceId: '73'},
   {url: 'https://tvcdn.test/resource/main.mp4?sign=y&t=1', duration: 5803, resolution: '480p', codec: 'h264', linkType: 'OutsideUrl', se: 0, ep: 0, resourceId: '72'},
 ]}};
+// The TV app's first play-info, as it answered on 29 Dec 2026 (Elf; made-up URLs): each quality its own file.
+const TV_PLAY_FIRST = {code: 0, message: 'ok', data: {title: 'Mock Film', streams: [], resources: [
+  {url: 'https://tvcdn.test/bt/uhd.mp4?sign=d&t=1', duration: 5804, resolution: '2160p', codec: 'h264', linkType: 'OutsideUrl', se: 0, ep: 0, resourceId: '85'},
+  {url: 'https://tvcdn.test/resource/fhd.mp4?sign=c&t=1', duration: 5803, resolution: '1080p', codec: 'h264', linkType: 'OutsideUrl', se: 0, ep: 0, resourceId: '84'},
+  {url: 'https://tvcdn.test/resource/sd.mp4?sign=b&t=1', duration: 5803, resolution: '480p', codec: 'h264', linkType: 'OutsideUrl', se: 0, ep: 0, resourceId: '82'},
+  {url: 'https://tvcdn.test/convert-h264/ld.mp4?sign=a&t=1', duration: 5803, resolution: '360p', codec: 'h264', linkType: 'OutsideUrl', se: 0, ep: 0, resourceId: '81'},
+]}};
 const TV_STAND_IN = {code: 0, message: 'ok', data: {resources: [{url: 'https://macdn.aoneroom.com/other/2026/10/10/80da52722ee7de7a4303290af6783424.mp4', duration: 23, resolution: '480p', codec: 'h264'}]}};
 {
-  let tvAnswer = TV_STAND_IN, plays = 0;
+  let tvAnswer = TV_STAND_IN, tvFirst = 'fail', plays = 0;
   const seen = [];
   globalThis.fetch = async (url, init = {}) => {
     const href = String(url), headers = new Headers(init.headers);
@@ -353,6 +360,7 @@ const TV_STAND_IN = {code: 0, message: 'ok', data: {resources: [{url: 'https://m
     if (href.includes('/media-player/get-domain')) return json({data: 'https://moviebox.ph'});
     if (href.startsWith('https://tv.aoneroom.com/wefeed-tv-bff/user/visitor-login')) return json({code: 0, data: {token: 'tv-tok'}});
     if (href.startsWith('https://tv.aoneroom.com/wefeed-tv-bff/subject/play-info/v2')) return json(tvAnswer);
+    if (href.startsWith('https://tv.aoneroom.com/wefeed-tv-bff/subject/play-info?')) {if (tvFirst === 'fail') throw new Error('no answer'); return json(tvFirst);}
     if (href.includes('/subject/play')) {plays++; return json(STAND_IN_PLAY);}
     throw new Error('unexpected fetch ' + href);
   };
@@ -379,6 +387,17 @@ const TV_STAND_IN = {code: 0, message: 'ok', data: {resources: [{url: 'https://m
     assert.equal(JSON.parse(tvCall.headers.get('x-client-info')).package_name, 'com.community.mbox.tv');
     assert.match(tvCall.headers.get('x-tr-signature'), /^\d+\|2\|[A-Za-z0-9+/]+=*$/);
     assert.equal(tvCall.headers.get('x-client-status'), null, 'the TV app sends no client status');
+    // The TV app's first play-info (without /v2) comes first: a file of its own at each quality, up to 2160p.
+    const clock = Date.now; let ahead = 0; Date.now = () => clock() + ahead;  // past the 5 minutes a title's list is kept
+    tvFirst = TV_PLAY_FIRST; seen.length = 0; ahead += 6 * 60 * 1000;
+    res = await ask(); streams = (await res.json()).streams;
+    assert.deepEqual(streams.map(stream => stream.title), ['2160p · MP4 · H264', '1080p · MP4 · H264', '480p · MP4 · H264', '360p · MP4 · H264']);
+    assert.ok(!seen.some(call => call.href.includes('/play-info/v2')), 'v2 is asked only when the first play-info has no real file');
+    // A first play-info with stand-ins alone falls back to v2.
+    tvFirst = TV_STAND_IN; ahead += 6 * 60 * 1000;
+    res = await ask(); streams = (await res.json()).streams;
+    assert.deepEqual(streams.map(stream => stream.title), ['480p · MP4 · H264', '360p · MP4 · H264']);
+    tvFirst = 'fail'; Date.now = clock;
     const login = seen.find(call => call.href.includes('/visitor-login'));
     assert.deepEqual([login.method, login.body], ['POST', '{}']);
     // Through Proteus, the signed video link carries the browser User-Agent and no Referer.

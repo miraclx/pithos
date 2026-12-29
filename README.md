@@ -94,8 +94,8 @@ Elf (movie tt0319343), 3.4 s
   ok    token    visitor token from apig.inmoviebox.com
   ok    search   22 results
   ok    subject  "Elf", subject 5818215316253462312, page 4eQykofuNV6
-  ok    play     website: 0 files, 1 stand-in; TV app: 5 files; Pithos lists 2
-  ok    file     480p · MP4 · H264: 206 video/mp4, 436 MB, MP4, 1h36m, from bcdnt.hakunaymatata.com
+  ok    play     website: 0 files, 1 stand-in; TV app: 5 files; Pithos lists 5
+  ok    file     2160p · MP4 · H264: 206 video/mp4, 4348 MB, MP4, 1h36m, from bcdnt.hakunaymatata.com
 ```
 
 When a step breaks, it names that step and what MovieBox answered. When MovieBox turns away the network the check runs

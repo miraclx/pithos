@@ -37,7 +37,7 @@ function stepOf(url) {
   if (/\/tab\/ranking-list$|\/tab-operating$/.test(pathname)) return 'token';
   if (pathname.endsWith('/search/v2')) return 'search';
   if (pathname.endsWith('/visitor-login')) return 'tv-login';
-  if (pathname.endsWith('/play-info/v2')) return 'tv-play';
+  if (/\/wefeed-tv-bff\/subject\/play-info(\/v2)?$/.test(pathname)) return 'tv-play';
   if (pathname.endsWith('/subject/play')) return 'web-play';
   if (pathname.endsWith('/get-domain')) return 'domain';
   return 'other';
