@@ -139,7 +139,8 @@ async function checkFile(stream) {
   try {
     res = await fetch(stream.url, {headers: {...request, Range: `bytes=0-${HEAD_BYTES - 1}`}, redirect: 'follow', signal: AbortSignal.timeout(FILE_MS)});
   } catch (error) {return {ok: false, said: `the CDN gave no answer (${errorText(error)})`, verdict: 'unreachable'};}
-  const host = RELAY && (res.url || stream.url).startsWith(RELAY.relayUrl) ? 'Proteus' : new URL(res.url || stream.url).host, type = (res.headers.get('content-type') ?? '').split(';')[0] || 'no content type';
+  // Through Proteus, by its main URL or its video tunnel's (which names itself on the answer): never print either.
+  const host = RELAY && ((res.url || stream.url).startsWith(RELAY.relayUrl) || res.headers.has('proteus-video')) ? 'Proteus' : new URL(res.url || stream.url).host, type = (res.headers.get('content-type') ?? '').split(';')[0] || 'no content type';
   if (res.status !== 206 && res.status !== 200) {
     const event = await record(res.url || stream.url, res);
     return {ok: false, said: `${stream.title} from ${host}: ${said(event)}`, verdict: verdictOf([event])};

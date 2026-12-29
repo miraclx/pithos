@@ -39,7 +39,8 @@ yourself. To change something later, open **Configure** on Pithos in Stremio.
 
 **Through your Proteus** plays in every app, Stremio included. The video streams through the computer running Proteus
 as you watch: each part passes on as it arrives, and none of it is kept. Away from that computer’s network, its upload
-speed sets the quality you can play.
+speed sets the quality you can play. Proteus 0.4.0 and later plays video by a tunnel of its own, so someone watching
+never holds up the next person opening a title.
 
 ```mermaid
 flowchart LR
@@ -126,7 +127,8 @@ GitHub’s run reads those two from the repository’s secrets.
   fresh ones when you open a title. An HLS or DASH video is signed for the folder its manifest sits in, so the manifest
   and each segment beside it come through the same link, and Proteus rewrites any entry that points outside that
   folder. A Proteus before v0.3.0 gets the HLS playlist’s own link with each entry signed by Proteus, and no DASH;
-  Pithos asks each Proteus which it is once an hour.
+  Pithos asks each Proteus which it is once an hour. Video links go to the video tunnel a Proteus names on its answers
+  (`Proteus-Video`, from v0.4.0), else to its URL.
 - **Stream responses** carry a `Server-Timing` header with the time each lookup stage took.
 
 ## Contributing

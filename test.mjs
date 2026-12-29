@@ -423,6 +423,8 @@ const TV_STAND_IN = {code: 0, message: 'ok', data: {resources: [{url: 'https://m
     assert.equal(JSON.parse(tvCall.headers.get('x-client-info')).package_name, 'com.community.mbox.tv');
     assert.match(tvCall.headers.get('x-tr-signature'), /^\d+\|2\|[A-Za-z0-9+/]+=*$/);
     assert.equal(tvCall.headers.get('x-client-status'), null, 'the TV app sends no client status');
+    const login = seen.find(call => call.href.includes('/visitor-login'));
+    assert.deepEqual([login.method, login.body], ['POST', '{}']);
     // The TV app's first play-info (without /v2) comes first: a file of its own at each quality, up to 2160p.
     const clock = Date.now; let ahead = 0; Date.now = () => clock() + ahead;  // past the 5 minutes a title's list is kept
     tvFirst = TV_PLAY_FIRST; seen.length = 0; ahead += 6 * 60 * 1000;
@@ -434,8 +436,6 @@ const TV_STAND_IN = {code: 0, message: 'ok', data: {resources: [{url: 'https://m
     res = await ask(); streams = (await res.json()).streams;
     assert.deepEqual(streams.map(stream => stream.title), ['480p · MP4 · H264', '360p · MP4 · H264']);
     tvFirst = 'fail'; Date.now = clock;
-    const login = seen.find(call => call.href.includes('/visitor-login'));
-    assert.deepEqual([login.method, login.body], ['POST', '{}']);
     // Through Proteus, the signed video link carries the browser User-Agent and no Referer.
     const relayEnv = {CONFIG_KEY: 'stand-in-key'}, relayTok = await sealConfig(relayEnv, {relayUrl: 'https://proteus.test', relaySecret: 'relay-secret', videoMode: 'relay'});
     const direct = globalThis.fetch;
@@ -459,7 +459,7 @@ const TV_STAND_IN = {code: 0, message: 'ok', data: {resources: [{url: 'https://m
   const realNow = Date.now, store = new Map(), puts = [], dropped = [];
   let tokens = 0, domains = 0, logins = 0, refuse = true;
   const searches = [];
-  Date.now = () => realNow() + 3 * 60 * 60 * 1000; // past every Map entry the tests above left
+  Date.now = () => realNow() + 25 * 60 * 60 * 1000; // past every Map entry the tests above left (a token is kept a day)
   globalThis.caches = {default: {
     match: async (key) => store.has(key) ? new Response(store.get(key)) : undefined,
     put: async (key, res) => {puts.push(key); store.set(key, await res.text());},
@@ -606,6 +606,62 @@ for (const href of ['https://cdn.test/index.m3u8', 'https://cdn.test/a/', 'https
     assert.deepEqual(seen.find(([host]) => host === 'v3-cinemeta.strem.io'), ['v3-cinemeta.strem.io', 200]);
     assert.ok(seen.some(([host, said]) => host === 'api3.aoneroom.com' && said === 'fetch failed'), 'a failed call is seen too');
   } finally {globalThis.fetch = realFetch;}
+}
+
+// A token mint asks every way at once and takes the first token: a host that never answers costs nothing. The token is
+// then kept for hours, so a lookup after a quiet spell skips the mint. Video links go to the video tunnel Proteus names
+// on its answers, and to the main URL when it names none or names something that is no URL to send players to.
+{
+  const realNow = Date.now;
+  let ahead = 50 * 60 * 60 * 1000, video = 'https://video.test', mints = [];
+  const SLOW = 4000; // a host that answers with no token, slowly
+  Date.now = () => realNow() + ahead; // past every token the tests above kept
+  const after = (ms, signal, value) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(value), ms);
+    signal?.addEventListener('abort', () => {clearTimeout(timer); reject(signal.reason);});
+  });
+  globalThis.fetch = async (url, init = {}) => {
+    const href = String(url);
+    if (href.includes('/meta/movie/tt22222222.json')) return new Response(JSON.stringify({meta: {name: 'Race Film', releaseInfo: '2026'}}));
+    if (!href.startsWith('https://main.test/s/')) throw new Error('unexpected fetch ' + href);
+    const at = JSON.parse(Buffer.from(href.slice('https://main.test/s/'.length).split('.')[0], 'base64url').toString()).u;
+    const named = video ? {'proteus-video': video} : {};
+    const json = (data, extra = {}) => new Response(JSON.stringify(data), {headers: {'content-type': 'application/json', ...named, ...extra}});
+    if (at.startsWith('https://apig.inmoviebox.com')) {mints.push('apig'); return after(SLOW, init.signal, json({}));}
+    if (at.includes('/tab-operating')) {
+      mints.push(new URL(at).host);
+      return at.startsWith('https://api4.') ? json({}, {'x-user': JSON.stringify({token: 'tok-api4'})}) : after(SLOW, init.signal, json({}));
+    }
+    if (at.includes('/subject-api/search/v2')) return json({data: {results: [{subjects: [{subjectType: 1, title: 'Race Film', releaseDate: '2026-02-01', subjectId: '77', detailUrl: ''}]}]}});
+    if (at.includes('/media-player/get-domain')) return json({data: 'https://moviebox.ph'});
+    if (at.includes('/visitor-login')) return json({code: 0, data: {token: 'tv-race'}});
+    if (at.includes('/wefeed-tv-bff/subject/play-info')) return json(TV_PLAY_FIRST);
+    if (at.includes('/subject/play')) return json(STAND_IN_PLAY);
+    throw new Error('unexpected target ' + at);
+  };
+  const open = (n) => {
+    const ctx = configContext({videoMode: 'relay', relayUrl: 'https://main.test', relaySecret: 'race-secret'}, `race:${n}`, 'https://pithos.test/c/x/configure');
+    return streamsFor(ctx, 'movie', 'tt22222222');
+  };
+  try {
+    const started = performance.now();
+    let streams = await open(1);
+    assert.ok(performance.now() - started < 2000, 'the hanging hosts held nothing up');
+    assert.deepEqual(mints.sort(), ['api3.aoneroom.com', 'api4.aoneroom.com', 'api5.aoneroom.com', 'api6.aoneroom.com', 'apig'], 'every way asked at once');
+    assert.equal(streams[0].title, '2160p · MP4 · H264');
+    assert.ok(streams.every(stream => stream.url.startsWith('https://video.test/s/')), 'video goes to the video tunnel');
+    // Six hours on, a lookup finds the token kept: no mint.
+    mints = []; ahead += 6 * 60 * 60 * 1000;
+    video = '';
+    streams = await open(2);
+    assert.deepEqual(mints, [], 'the token is kept past a quiet spell');
+    assert.ok(streams.every(stream => stream.url.startsWith('https://main.test/s/')), 'no video tunnel named: the main URL');
+    for (const named of ['http://video.test', 'https://192.168.1.2', 'not a url']) {
+      video = named;
+      streams = await open(named);
+      assert.ok(streams.every(stream => stream.url.startsWith('https://main.test/s/')), `${named} is not taken`);
+    }
+  } finally {globalThis.fetch = realFetch; Date.now = realNow;}
 }
 
 // The landing page: a static file at / that runs no Worker, says where to set up, and links both repositories. No file under

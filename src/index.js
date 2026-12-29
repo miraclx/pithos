@@ -5,7 +5,7 @@
 
 const MANIFEST = {
   id: 'org.aiohub.pithos',
-  version: '1.4.1',
+  version: '1.4.2',
   name: 'Pithos',
   description: 'MovieBox streams for Stremio.',
   resources: ['stream'],
@@ -42,7 +42,10 @@ const TV_UA = 'Dalvik/2.1.0 (Linux; U; Android 11; BRAVIA 4K VH2 Build/RP1A.2007
 /* MovieBox's stand-ins: anything under two minutes, its /other/ notice files, and the clips other clients list. */
 const STAND_IN = /aoneroom\.com\/other\/|\/notice\.mp4|80da52722ee7de7a4303290af6783424|b164fbfb4347792950bdfbfb563d39d9|9a0461bc39da389663bf3dbb17091d3f|1c7de0bd3393702d9191801f15f88f8d/i;
 export const isStandIn = (entry, url) => STAND_IN.test(url) || (Number(entry.duration) > 0 && Number(entry.duration) < 120);
-const TOKEN_MS = 10 * 60 * 1000, DOMAIN_MS = 60 * 60 * 1000;
+/* MovieBox's visitor tokens, phone app's and TV app's alike, last 90 days (their own expiry, 29 Dec 2026). Kept for a day,
+   a lookup after a quiet spell finds one ready instead of waiting on a login through Proteus; one MovieBox refuses is
+   dropped for every link and minted again on the spot. */
+const TOKEN_MS = 24 * 60 * 60 * 1000, DOMAIN_MS = 60 * 60 * 1000;
 const WAIT = 7000;
 // The whole stream request, error stream included, answers inside 15 s (ANSWER), a common addon timeout in Stremio
 // clients and aggregators: 12 s of lookups, then, only when no call reached Proteus, 2 to 5 s to ask whether it is up.
@@ -175,6 +178,7 @@ export const configContext = (config, cacheKey, setupUrl) => ({
   cacheKey, setupUrl, videoMode: config.videoMode, deadline: Date.now() + BUDGET,
   relay: config.relayUrl ? {url: config.relayUrl, secret: config.relaySecret} : null,
   trouble: '', late: false, // what went wrong on the way, for the error stream
+  videoUrl: '', // the Proteus video tunnel's URL, from its answers this request; video links go there when it has one
   heard: false, // whether Proteus itself answered any call this request: then it is up, whatever failed after
   answerBy: Date.now() + ANSWER,
 });
@@ -219,6 +223,9 @@ async function relayFetch(ctx, url, {method = 'GET', headers: given, body, timeo
   // A Proteus that refuses a header MovieBox now needs (SITE_GATE: a byte outside ASCII) predates sending it.
   if (res.status === 400 && said === 'bad header') ctx.trouble = 'update';
   if (fromProteus(res, said)) ctx.heard = true;
+  // Proteus 0.4.0 names its video tunnel on every answer it relays, and never passes on a target's header of that name.
+  const video = cleanRelayUrl(res.headers.get('proteus-video') ?? '');
+  if (video) ctx.videoUrl = video;
   return res;
 }
 export function hmacMd5B64(key, message) {
@@ -295,7 +302,7 @@ async function mobileRequest(ctx, host, path, {method = 'GET', params = null, bo
   return {status: res.status, json, token: nextToken, raw: res};
 }
 
-// A token request that keeps the token, with one retry ring across the API hosts.
+// The ways to a token: the ranking list on its own host, and each API host's tab list.
 const TOKEN_WAYS = [
   [TOKEN_HOST, TOKEN_PATH, {tabId: 0, categoryType: '4516404531735022304', page: 1, perPage: 1}],
   ...MOBILE_HOSTS.map(host => [host, '/wefeed-mobile-bff/tab-operating', {page: 1, tabId: 0, version: ''}]),
@@ -304,12 +311,15 @@ const TOKEN_WAYS = [
 async function mobileToken(ctx, force = false) {
   if (force) await sharedDrop('mobile-token');
   else {const cached = await sharedGet('mobile-token'); if (cached) return cached;}
-  for (const [host, path, params] of TOKEN_WAYS) {
-    if (timeLeft(ctx, WAIT) < LEAST) {ctx.late = true; break;}
-    const got = await mobileRequest(ctx, host, path, {params}).catch(() => null);
-    if (got?.token) return sharedPut('mobile-token', got.token, TOKEN_MS);
-  }
-  return null;
+  if (timeLeft(ctx, WAIT) < LEAST) {ctx.late = true; return null;}
+  // Every way at once, and the first token wins: one by one, a host that hangs held the next for its whole 7 s, and the
+  // ranking list alone took up to 5 s through Proteus (29 Dec 2026).
+  const token = await Promise.any(TOKEN_WAYS.map(async ([host, path, params]) => {
+    const got = await mobileRequest(ctx, host, path, {params});
+    if (!got.token) throw new Error('no token');
+    return got.token;
+  })).catch(() => null);
+  return token ? sharedPut('mobile-token', token, TOKEN_MS) : null;
 }
 
 async function mobileApi(ctx, path, options = {}) {
@@ -574,9 +584,13 @@ export function folderOf(href) {
    for its folder, with r so Proteus rewrites only the entries that would leave it; the path after the link is the
    manifest's own, so its name is there for apps that read one. A Proteus before v0.3.0 refuses the folder field, so it
    gets what v0.2.0 takes: HLS as a link for the playlist with r: 'hls' (every Proteus takes r; earlier ones ignore it),
-   named /stream.m3u8 when the Proteus takes a name, and no DASH, whose templates no one can sign one segment at a time. */
+   named /stream.m3u8 when the Proteus takes a name, and no DASH, whose templates no one can sign one segment at a time.
+   Every link goes to the Proteus's video tunnel when it names one: a tunnel carries its connections one after another,
+   so a film playing through the main URL held each lookup behind its bytes, 11 to 55 s for a TLS handshake that took 1
+   to 2 s otherwise (29 Dec 2026), and opening another title failed while anyone watched. */
 async function streamsForConfig(ctx, base) {
   if (ctx.videoMode !== 'relay' || !ctx.relay) return base.map(directStream);
+  const at = ctx.videoUrl || ctx.relay.url;
   const takes = base.some(stream => stream.kind !== 'FILE') ? await relayTakes(ctx) : PLAIN;
   const relayable = takes.folders ? base : base.filter(stream => stream.kind !== 'DASH');
   // A day: past any watch session and a hub's six-hour failover copy, while a link that leaks stops working the next day.
@@ -588,13 +602,13 @@ async function streamsForConfig(ctx, base) {
     const folder = r && takes.folders ? folderOf(stream.url) : null;
     let url;
     if (folder) {
-      url = `${ctx.relay.url}/s/${await signCapability(ctx.relay.secret, {p: folder.prefix, h, exp, r})}/${folder.rest}`;
+      url = `${at}/s/${await signCapability(ctx.relay.secret, {p: folder.prefix, h, exp, r})}/${folder.rest}`;
     } else {
       // A file link with r: v0.3.0 gives a DASH template a folder link of its own, so DASH still plays when its folder
       // can't be named.
       const cap = await signCapability(ctx.relay.secret, {u: stream.url, m: ['GET', 'HEAD'], h, exp, ...(r ? {r} : {})});
       const name = takes.names && kind === 'HLS' ? '/stream.m3u8' : takes.names && kind === 'DASH' ? '/stream.mpd' : '';
-      url = `${ctx.relay.url}/s/${cap}${name}`;
+      url = `${at}/s/${cap}${name}`;
     }
     return {...stream, url, ...(videoSize ? {behaviorHints: {videoSize}} : {})};
   }));
