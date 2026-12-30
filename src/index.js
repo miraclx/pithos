@@ -1,11 +1,12 @@
 /* Pithos: MovieBox films and series for Stremio, AIOStreams and AIOHub.
    For each title it asks Cinemeta for the title's name, then MovieBox's TV app for the title (its search, then its browse
    list) and for the title's files. Each file is a plain link to MovieBox's CDN that any app plays as it is (29 Dec 2026: any user agent or
-   none, no Referer, from any network, and a link fetched on one network plays on another). */
+   none, no Referer, from any network, and a link fetched on one network plays on another). A title the TV app doesn't list
+   is looked up in MovieBox's phone app through Proteus, when the Worker has one; its files still come from the TV app. */
 
 const MANIFEST = {
   id: 'org.aiohub.pithos',
-  version: '2.0.0',
+  version: '2.1.0',
   name: 'Pithos',
   description: 'MovieBox streams for Stremio.',
   resources: ['stream'],
@@ -82,13 +83,16 @@ export function hmacMd5B64(key, message) {
 /* One made-up TV per isolate, made on its first call (Workers allow no random values at load). */
 let tvInfo = '';
 const clientInfo = () => tvInfo ||= JSON.stringify({device_id: hex(crypto.getRandomValues(new Uint8Array(16))), os_version: '11', gaid: crypto.randomUUID(), ...TV_APP});
-/* The signature MovieBox checks: method, accept, content type, an empty body, the time, and the path with its query sorted. */
-export function tvSignature(path, params, ts) {
+/* The signature MovieBox checks, its TV and phone apps alike: method, accept, content type, the body's length in bytes
+   and its MD5 (both empty with no body), the time, and the path with its query sorted. */
+export function signature(method, contentType, path, params, body, ts) {
   const query = Object.entries(params).map(([key, value]) => [key, String(value)]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
     .map(([key, value]) => `${key}=${value}`).join('&');
-  const canonical = ['GET', 'application/json', 'application/json', '', String(ts), '', query ? `${path}?${query}` : path].join('\n');
+  const canonical = [method, 'application/json', contentType, body === null ? '' : String(enc(body).length), String(ts),
+    body === null ? '' : md5Hex(body), query ? `${path}?${query}` : path].join('\n');
   return `${ts}|2|${hmacMd5B64(APP_KEY, canonical)}`;
 }
+export const tvSignature = (path, params, ts) => signature('GET', 'application/json', path, params, null, ts);
 /* One GET to the TV API: its data, or an error naming what MovieBox answered. ctx.said keeps each answer, for the log. */
 async function tv(ctx, path, params, quiet = false) {
   const ms = ctx.deadline - Date.now();
@@ -157,6 +161,101 @@ async function cinemeta(ctx, type, imdbId) {
   return {name: String(meta.name), year: /(19|20)\d{2}/.exec(String(meta.releaseInfo ?? meta.year ?? ''))?.[0] ?? null,
     genres: Array.isArray(meta.genres) ? meta.genres.map(String) : [], country: String(meta.country ?? '').split(',')[0].trim(),
     minutes: Number(/(\d+)\s*min/.exec(String(meta.runtime ?? ''))?.[1]) || 0};
+}
+
+/* ---------- MovieBox's phone app, through Proteus, for a title the TV app doesn't list ---------- */
+/* About 1 title in 100 is in neither the TV app's search nor its browse list, though the TV app plays it by its id (30 Dec
+   2026: "The Wedding Party" (2016), "Friends Sex and Games"). The phone app's search lists them, but its API turns away
+   Cloudflare (440) and GitHub (403). So when this Pithos has a Proteus (the Worker's secrets PROTEUS_URL and
+   PROTEUS_SECRET), a title the TV app misses is searched for there, through Proteus, on a computer MovieBox answers. Only
+   the search goes through it: the title's id comes back, and its files come from the TV app as always, so playing never
+   needs that computer. Without a Proteus, a miss is a miss. */
+const PHONE_HOSTS = ['https://api3.aoneroom.com', 'https://api4.aoneroom.com', 'https://api5.aoneroom.com', 'https://api6.aoneroom.com'];
+const PHONE_UA = 'com.community.mbox.in/50020130 (Linux; U; Android 14; en_US; Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)';
+const PHONE_APP = {package_name: 'com.community.mbox.in', version_name: '4.0.03.0920.03', version_code: 50020130};
+/* The phone app's search needs a visitor token (without one: 441 "miss token", 30 Dec). Any of these hands one out, in its
+   x-user header; it lasts 90 days and is kept 7, and one MovieBox refuses is minted again on the spot. */
+const PHONE_TOKEN_ASKS = [
+  ['https://apig.inmoviebox.com', '/wefeed-mobile-bff/tab/ranking-list', {tabId: 0, categoryType: '4516404531735022304', page: 1, perPage: 1}],
+  ...PHONE_HOSTS.map(host => [host, '/wefeed-mobile-bff/tab-operating', {page: 1, tabId: 0, version: ''}]),
+];
+const TOKEN_S = 7 * 86400;
+/* The computer Proteus runs on may be asleep or off. The answer waits on it at most 4 s (less when the TV app's lookups
+   have used the time), leaving 1.5 s for the title's files. A lookup still going then carries on past the answer, 20 s
+   in all, and keeps what it finds, so the next ask of that title has it. */
+const PHONE_WAIT = 4000, FILES_MS = 1500, PHONE_MOST = 20000, PHONE_CALL = 8000;
+
+const b64url = (bytes) => {let text = ''; for (const byte of bytes) text += String.fromCharCode(byte); return btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');};
+/* A Proteus link: base64url(the JSON claim) '.' base64url(HMAC-SHA256(secret, that)). The claim allows one URL, one
+   method, these headers and, with a body, that body's SHA-256, for five minutes (proteus src/main.rs, struct Claim). */
+export async function proteusLink(secret, claim) {
+  const body = b64url(enc(JSON.stringify(claim)));
+  const key = await crypto.subtle.importKey('raw', enc(secret), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
+  return `${body}.${b64url(new Uint8Array(await crypto.subtle.sign('HMAC', key, enc(body))))}`;
+}
+/* Proteus's own one-line refusals (proteus src/main.rs). An answer that is none of these, no JSON and no success is a
+   gateway's page: Proteus itself didn't answer. */
+const PROTEUS_SAYS = new Set(['malformed', 'bad signature', 'bad payload', 'no target', 'expired', 'bad method', 'bad header', 'bad rewrite', 'bad prefix', 'bad path', 'unknown field', 'target not allowed', 'body mismatch', 'body too large', 'body unreadable', 'method not allowed', 'target timed out', 'target unreachable']);
+/* One call to the phone app's API through Proteus: MovieBox's status, its JSON and the token it hands out. Throws when
+   Proteus didn't answer, or refused the link (a wrong secret, a clock off), so no other host is tried for nothing. */
+let phoneDevice = '';
+async function phoneCall(ctx, host, path, {method = 'GET', params = {}, body = null, token = null} = {}) {
+  const ms = Math.min(PHONE_CALL, ctx.deadline - Date.now());
+  if (ms < 300) throw new Error('out of time');
+  const bodyText = body === null ? null : JSON.stringify(body), contentType = bodyText === null ? 'application/json' : 'application/json; charset=utf-8';
+  const query = Object.entries(params).map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`).join('&');
+  const ts = Date.now();
+  phoneDevice ||= hex(crypto.getRandomValues(new Uint8Array(16)));
+  const headers = {
+    accept: 'application/json', 'content-type': contentType, 'user-agent': PHONE_UA,
+    'x-client-token': `${ts},${md5Hex(String(ts).split('').reverse().join(''))}`,
+    'x-tr-signature': signature(method, contentType, path, params, bodyText, ts),
+    'x-client-info': JSON.stringify({...PHONE_APP, os: 'android', os_version: '14', device_id: phoneDevice, install_store: 'official', brand: 'google', model: 'Pixel 8', system_language: 'en', net: 'NETWORK_WIFI', region: 'NG', timezone: 'Africa/Lagos', sp_code: ''}),
+    'x-client-status': '0', ...(token ? {authorization: `Bearer ${token}`} : {}),
+  };
+  const claim = {u: `${host}${path}${query ? `?${query}` : ''}`, m: method, h: headers, exp: Math.floor(Date.now() / 1000) + 300,
+    ...(bodyText === null ? {} : {b: b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', enc(bodyText))))})};
+  const res = await fetch(`${ctx.proteus.url}/s/${await proteusLink(ctx.proteus.secret, claim)}`, {method, body: bodyText ?? undefined, signal: AbortSignal.timeout(ms)})
+    .catch(() => {throw new Error('Proteus did not answer');});
+  const said = res.status >= 400 ? (await res.clone().text().catch(() => '')).trim().slice(0, 40) : '';
+  const json = /json/i.test(res.headers.get('content-type') ?? '') ? await res.json().catch(() => null) : null;
+  if (res.status >= 400 && !json && !PROTEUS_SAYS.has(said)) throw new Error(`Proteus did not answer (${res.status})`);
+  if (said === 'bad signature' || said === 'expired' || said === 'bad header' || said === 'unknown field') throw new Error(`Proteus: ${said}`);
+  let handed = null; try {handed = JSON.parse(res.headers.get('x-user') || '{}').token || null;} catch {handed = null;}
+  ctx.said.push(`phone ${path.split('/').pop()} ${res.status}${json && json.code !== 0 ? ` code ${json.code}` : said ? ` ${said}` : ''}`);
+  return {status: res.status, json, token: typeof handed === 'string' ? handed : null};
+}
+const TOKEN_KEY = 'https://pithos.shared/v1/phone-token';
+async function phoneToken(ctx, fresh = false) {
+  if (fresh) await globalThis.caches?.default?.delete(TOKEN_KEY).catch(() => {});
+  else {const kept = await cacheGet(TOKEN_KEY); if (kept?.token) return kept.token;}
+  // Every way at once, the first token wins.
+  const token = await Promise.any(PHONE_TOKEN_ASKS.map(async ([host, path, params]) => {
+    const got = await phoneCall(ctx, host, path, {params});
+    if (!got.token) throw new Error('no token');
+    return got.token;
+  })).catch(error => {throw error?.errors?.find(one => /Proteus/.test(one?.message)) ?? new Error('no phone token');});
+  await cachePut(TOKEN_KEY, {token}, TOKEN_S);
+  return token;
+}
+/* The phone app's search: its results, each a title with its id (subjectId), name, kind and date. MovieBox's own refusal
+   of the token (401, 407, 441) mints another once; a host that fails hands over to the next. */
+async function phoneSearch(ctx, keyword) {
+  let token = await phoneToken(ctx);
+  for (let round = 0; round < 2; round++) {
+    let refused = false;
+    for (const host of PHONE_HOSTS) {
+      const got = await phoneCall(ctx, host, '/wefeed-mobile-bff/subject-api/search/v2', {method: 'POST', body: {page: 1, perPage: 20, keyword, restrictKid: 1}, token});
+      if ([401, 407, 441].includes(got.status) || [401, 407, 441].includes(got.json?.code)) {refused = true; break;}
+      if (got.status === 200 && got.json?.code === 0) {
+        const groups = got.json.data?.results ?? got.json.data?.items ?? [];
+        return (Array.isArray(groups) ? groups : []).flatMap(group => Array.isArray(group?.subjects) ? group.subjects : group?.subjectId ? [group] : []);
+      }
+    }
+    if (!refused) break;
+    token = await phoneToken(ctx, true);
+  }
+  throw new Error('the phone app did not answer');
 }
 
 /* ---------- title matching ---------- */
@@ -260,18 +359,25 @@ export function dubOf(title) {
   return language && kind?.toLowerCase() !== 'sub' && DUBS.has(language[0].toUpperCase() + language.slice(1).toLowerCase()) ? language[0].toUpperCase() + language.slice(1).toLowerCase() : '';
 }
 const cache = new Map();
-const matchKey = (type, imdbId) => `https://pithos.match/v1/${type}/${imdbId}`;
-async function matchGet(type, imdbId) {
-  const hit = await globalThis.caches?.default?.match(matchKey(type, imdbId)).catch(() => null);
+/* The Workers Cache API of the place Pithos runs: a title's match, and the phone app's visitor token. */
+async function cacheGet(key) {
+  const hit = await globalThis.caches?.default?.match(key).catch(() => null);
   return hit ? hit.json().catch(() => null) : null;
 }
-const matchPut = (type, imdbId, value, seconds) => globalThis.caches?.default?.put(matchKey(type, imdbId),
+const cachePut = (key, value, seconds) => globalThis.caches?.default?.put(key,
   new Response(JSON.stringify(value), {headers: {'content-type': 'application/json', 'cache-control': `max-age=${seconds}`}})).catch(() => {});
+const matchKey = (type, imdbId) => `https://pithos.match/v1/${type}/${imdbId}`;
+const matchGet = (type, imdbId) => cacheGet(matchKey(type, imdbId));
+const matchPut = (type, imdbId, value, seconds) => cachePut(matchKey(type, imdbId), value, seconds);
+/* A title not found, kept 12 hours with Cinemeta's answer, so a Proteus can still be asked for it without asking Cinemeta
+   or the TV app again. asked: the phone app was asked (or the title it named was another film), so it isn't asked again. */
+const keepNone = (type, imdbId, meta, asked = false) => matchPut(type, imdbId, {none: true, meta, ...(asked ? {asked: true} : {})}, NONE_S);
 /* The streams for one Stremio id. Only MovieBox's real answers are kept, for 5 minutes; a failure is asked again. */
 // A language MovieBox names that has no code here ("Swahili dub"): shown by its name, unknown to an aggregator.
 const namedAudio = (name) => {const said = String(name ?? '').replace(/\s*(dub|sub)$/i, '').trim(); return said && !/^original/i.test(said) ? ['', said, ''] : null;};
 // Work that may finish after the answer: kept past it by the Worker's waitUntil when there is one.
 const later = (ctx, promise) => ctx.waitUntil ? ctx.waitUntil(promise) : promise;
+const yearOffOf = (meta, item) => {const year = /(19|20)\d{2}/.exec(String(item?.releaseDate ?? ''))?.[0]; return meta.year && year ? Math.abs(Number(year) - Number(meta.year)) : 0;};
 /* Finding a title: Cinemeta's name, year and running time, then MovieBox's title and its versions. The search first. It
    settles the title only with exactly this name from the same year or the next: the search often has another title of the
    same name and leaves out the right one ("Obsession" 2022 for 2026's, "The Wedding Party" 2025 for 2016's, 30 Dec).
@@ -281,15 +387,78 @@ async function findMatch(ctx, type, imdbId, isMovie) {
   const meta = await cinemeta(ctx, type, imdbId);
   if (!meta) return null;
   const exact = (item) => Boolean(item) && stripTitle(item.title) === stripTitle(meta.name);
-  const yearOff = (item) => {const year = /(19|20)\d{2}/.exec(String(item?.releaseDate ?? ''))?.[0]; return meta.year && year ? Math.abs(Number(year) - Number(meta.year)) : 0;};
   let picked = pickCandidate(await search(ctx, stripTitle(meta.name).slice(0, 80) || meta.name, isMovie), meta.name, meta.year, isMovie);
-  if (!exact(picked) || yearOff(picked) > 1) {
+  if (!exact(picked) || yearOffOf(meta, picked) > 1) {
     const listed = pickCandidate(await browse(ctx, meta, isMovie), meta.name, meta.year, isMovie);
-    if (listed && (!picked || (exact(listed) && (!exact(picked) || yearOff(listed) < yearOff(picked))))) picked = listed;
+    if (listed && (!picked || (exact(listed) && (!exact(picked) || yearOffOf(meta, listed) < yearOffOf(meta, picked))))) picked = listed;
   }
-  if (!picked) {later(ctx, matchPut(type, imdbId, {none: true}, NONE_S)); return {none: true};}
-  const versions = await versionsOf(ctx, picked.subjectId);
-  return {meta, picked: {subjectId: picked.subjectId, title: picked.title, releaseDate: picked.releaseDate}, versions, yearOff: yearOff(picked)};
+  if (!picked) return {none: true, meta};
+  return {meta, picked: {subjectId: picked.subjectId, title: picked.title, releaseDate: picked.releaseDate}, versions: await versionsOf(ctx, picked.subjectId), yearOff: yearOffOf(meta, picked)};
+}
+
+/* Asking the phone app, through Proteus, for a title the TV app missed: its id, then its versions from the TV app. Every
+   outcome is kept: a find 7 days, as the TV app's; "not there" 12 hours, not asked again; a Proteus that failed 12 hours
+   as a miss that asks Proteus again. One lookup a title at a time in each place Pithos runs. */
+const phoneAsks = new Map();
+async function phoneLookup(ctx, type, imdbId, meta, isMovie) {
+  const own = {...ctx, deadline: Date.now() + PHONE_MOST};
+  try {
+    const picked = pickCandidate(await phoneSearch(own, stripTitle(meta.name).slice(0, 80) || meta.name), meta.name, meta.year, isMovie);
+    if (!picked) {own.said.push('phone: none'); await keepNone(type, imdbId, meta, true); return {none: true};}
+    const match = {meta, picked: {subjectId: picked.subjectId, title: picked.title, releaseDate: picked.releaseDate}, versions: await versionsOf(own, picked.subjectId), yearOff: yearOffOf(meta, picked), phone: true};
+    await matchPut(type, imdbId, match, MATCH_S);
+    // One line a find, to count what the phone app adds.
+    console.log(JSON.stringify({pithos: 'phone', imdb: imdbId, type}));
+    return {found: match};
+  } catch (error) {
+    own.said.push(String(error?.message ?? error).replace(/https?:\/\/\S+/g, '<url>').slice(0, 80));
+    await keepNone(type, imdbId, meta);
+    return {failed: true};
+  }
+}
+/* The phone app's answer, or null when there is nothing to ask: no Proteus, or it was asked already. slow: the answer
+   can't wait longer; the lookup goes on and keeps what it finds. */
+async function askPhone(ctx, type, imdbId, isMovie, match) {
+  if (!ctx.proteus || match.asked || match.phone) return null;
+  const meta = match.meta ?? await cinemeta(ctx, type, imdbId);
+  if (!meta) return null;
+  const key = `${type}:${imdbId}`;
+  let pending = phoneAsks.get(key);
+  if (!pending) {
+    pending = phoneLookup(ctx, type, imdbId, meta, isMovie).finally(() => phoneAsks.delete(key));
+    phoneAsks.set(key, pending);
+    later(ctx, pending);
+  }
+  let timer;
+  const slow = new Promise(resolve => {timer = setTimeout(() => resolve({slow: true}), Math.max(0, Math.min(PHONE_WAIT, ctx.deadline - Date.now() - FILES_MS)));});
+  try {return await Promise.race([pending, slow]);} finally {clearTimeout(timer);}
+}
+
+/* A match's streams: every audio version MovieBox has of it, the original first, each its own stream labelled with its
+   language. Null when it is another film of the same name. */
+async function serve(ctx, type, imdbId, match, isMovie, se, ep) {
+  const {meta, picked, versions} = match;
+  ctx.said.push(`picked ${String(picked.title).slice(0, 40)} ${String(picked.releaseDate ?? '').slice(0, 4)}${match.phone ? ' (phone)' : ''}`);
+  // A version with subtitles (type 1) is the original's audio and is not served twice. With no versions listed, the title
+  // found alone, its language from a dub named in its brackets.
+  const audios = versions.filter(item => item.type !== 1);
+  const lead = audios.find(item => item.original);
+  const served = [lead, ...audios.filter(item => item !== lead)].filter(Boolean).slice(0, MOST_VERSIONS)
+    .map(item => ({subjectId: item.subjectId, audio: languageOf(item.lanCode) ?? namedAudio(item.lanName)}));
+  if (!versions.some(item => String(item.subjectId) === String(picked.subjectId)) && served.length < MOST_VERSIONS)
+    served.push({subjectId: picked.subjectId, audio: dubOf(picked.title) ? Object.values(LANGUAGE).find(item => item[1] === dubOf(picked.title)) ?? null : null});
+  const files = await Promise.all(served.map(one => filesOf(ctx, one.subjectId, se, ep).catch(() => [])));
+  const named = isMovie ? `${meta.name}${meta.year ? ` (${meta.year})` : ''}` : `${meta.name} S${String(se).padStart(2, '0')}E${String(ep).padStart(2, '0')}`;
+  // A film of this name from another year is MovieBox's dating (it often dates a title by when it was added) or another film.
+  // Its length tells them apart: it is kept only when a file runs within a fifth of the film's running time (Cinemeta's),
+  // so "Cry Freedom" (1987, 157 min) is not served for the 1981 film, nor a 4-hour upload for "The Wedding Party" (2016).
+  if (!match.checked && isMovie && match.yearOff > 1 && meta.minutes) {
+    const fits = files.flat().some(file => Math.abs(Number(file.duration) / 60 - meta.minutes) <= meta.minutes / 5);
+    ctx.said.push(`year ${match.yearOff} off, length ${fits ? 'fits' : 'does not fit'}`);
+    if (!fits) return null;
+  }
+  if (!match.kept) later(ctx, matchPut(type, imdbId, {...match, checked: true, kept: true}, MATCH_S));
+  return {streams: served.flatMap((one, n) => streamsOf(files[n], named, one.audio)), files};
 }
 
 export async function streamsFor(ctx, type, id) {
@@ -305,37 +474,28 @@ export async function streamsFor(ctx, type, id) {
   try {
     const se = isMovie ? 0 : Number(s) || 1, ep = isMovie ? 0 : Number(e) || 1;
     let match = await matchGet(type, imdbId);
+    const wasKept = Boolean(match);
     if (match) ctx.said.push(match.none ? 'match kept: none' : 'match kept');
     else {
       match = await findMatch(ctx, type, imdbId, isMovie);
       if (!match) return [];
     }
-    if (match.none) {ctx.miss = true; return remember([]);}
-    const {meta, picked, versions} = match;
-    ctx.said.push(`picked ${String(picked.title).slice(0, 40)} ${String(picked.releaseDate ?? '').slice(0, 4)}`);
-    // Every audio version MovieBox has of it, the original first, each its own stream labelled with its language. A version
-    // with subtitles (type 1) is the original's audio and is not served twice. With no versions listed, the title found alone,
-    // its language from a dub named in its brackets.
-    const audios = versions.filter(item => item.type !== 1);
-    const lead = audios.find(item => item.original);
-    const served = [lead, ...audios.filter(item => item !== lead)].filter(Boolean).slice(0, MOST_VERSIONS)
-      .map(item => ({subjectId: item.subjectId, audio: languageOf(item.lanCode) ?? namedAudio(item.lanName)}));
-    if (!versions.some(item => String(item.subjectId) === String(picked.subjectId)) && served.length < MOST_VERSIONS)
-      served.push({subjectId: picked.subjectId, audio: dubOf(picked.title) ? Object.values(LANGUAGE).find(item => item[1] === dubOf(picked.title)) ?? null : null});
-    const files = await Promise.all(served.map(one => filesOf(ctx, one.subjectId, se, ep).catch(() => [])));
-    const named = isMovie ? `${meta.name}${meta.year ? ` (${meta.year})` : ''}` : `${meta.name} S${String(se).padStart(2, '0')}E${String(ep).padStart(2, '0')}`;
-    // A film of this name from another year is MovieBox's dating (it often dates a title by when it was added) or another film.
-    // Its length tells them apart: it is kept only when a file runs within a fifth of the film's running time (Cinemeta's),
-    // so "Cry Freedom" (1987, 157 min) is not served for the 1981 film, nor a 4-hour upload for "The Wedding Party" (2016).
-    if (!match.checked && isMovie && match.yearOff > 1 && meta.minutes) {
-      const fits = files.flat().some(file => Math.abs(Number(file.duration) / 60 - meta.minutes) <= meta.minutes / 5);
-      ctx.said.push(`year ${match.yearOff} off, length ${fits ? 'fits' : 'does not fit'}`);
-      if (!fits) {ctx.miss = true; later(ctx, matchPut(type, imdbId, {none: true}, NONE_S)); return remember([]);}
+    let got = match.none ? null : await serve(ctx, type, imdbId, match, isMovie, se, ep);
+    if (!got) {
+      // The TV app has no title of this name, or only another film of it: the phone app, when there is a Proteus to ask.
+      const phone = await askPhone(ctx, type, imdbId, isMovie, match);
+      ctx.miss = true;
+      if (phone?.slow || phone?.failed) {ctx.phone = phone.slow ? 'slow' : 'failed'; return [];}
+      if (phone?.found) {
+        got = await serve(ctx, type, imdbId, phone.found, isMovie, se, ep);
+        if (got) ctx.miss = false;
+        else later(ctx, keepNone(type, imdbId, phone.found.meta, true));
+      } else if (!phone && !(wasKept && match.none)) later(ctx, keepNone(type, imdbId, match.meta, match.asked || match.phone));
+      if (!got && ctx.proteus) ctx.phone = 'none';
+      if (!got) return remember([]);
     }
-    if (!match.kept) later(ctx, matchPut(type, imdbId, {...match, checked: true, kept: true}, MATCH_S));
-    const streams = served.flatMap((one, n) => streamsOf(files[n], named, one.audio));
-    if (!streams.length && files.flat().some(isStandIn)) return trouble('standin');
-    return remember(streams);
+    if (!got.streams.length && got.files.flat().some(isStandIn)) return trouble('standin');
+    return remember(got.streams);
   } catch (error) {
     ctx.said.push(String(error?.message ?? error).replace(/https?:\/\/\S+/g, '<url>').slice(0, 80));
     return trouble(Date.now() >= ctx.deadline - 300 ? 'slow' : 'moviebox');
@@ -353,11 +513,15 @@ export default {
     const match = /^\/stream\/(movie|series)\/(tt\d+(?::\d+:\d+)?)\.json$/.exec(decodeURIComponent(path));
     if (!match) return json({error: 'Not found'}, 404);
     const started = Date.now();
-    const ctx = {deadline: started + BUDGET, said: [], home: url.origin, waitUntil: execution?.waitUntil?.bind(execution)};
+    // A Proteus, when the Worker has both secrets: asked only for a title the TV app misses. Neither is ever logged.
+    const proteus = env?.PROTEUS_URL && env?.PROTEUS_SECRET ? {url: String(env.PROTEUS_URL).trim().replace(/\/+$/, ''), secret: String(env.PROTEUS_SECRET)} : null;
+    const ctx = {deadline: started + BUDGET, said: [], home: url.origin, proteus, waitUntil: execution?.waitUntil?.bind(execution)};
     const streams = await streamsFor(ctx, match[1], match[2]);
     // One line a lookup for Workers logs: where it ran, what each call answered, how many files. Never a link.
-    // A title MovieBox's TV app doesn't have (or has only as another film), one line an ask, to count what is missed.
-    if (ctx.miss) console.log(JSON.stringify({pithos: 'miss', imdb: match[2].split(':')[0], type: match[1]}));
+    // A title found by neither MovieBox's TV app nor (with a Proteus) its phone app, one line an ask, to count what is
+    // missed. phone, with a Proteus: none (the phone app hasn't it either, or has only another film), slow (no answer in
+    // time; the lookup goes on), failed (Proteus didn't answer, or refused).
+    if (ctx.miss) console.log(JSON.stringify({pithos: 'miss', imdb: match[2].split(':')[0], type: match[1], ...(ctx.phone ? {phone: ctx.phone} : {})}));
     console.log(JSON.stringify({pithos: 'lookup', colo: request.cf?.colo, id: match[2], said: ctx.said, files: streams.filter(s => s.url).length, ms: Date.now() - started}));
     return json({streams});
   },

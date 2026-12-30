@@ -37,15 +37,34 @@ flowchart LR
   app[Your app] -- streams? --> pithos[Pithos]
   pithos --> cinemeta[Cinemeta]
   pithos --> tv[MovieBox TV app]
+  pithos -. a title the TV app doesn't list .-> proteus[Your Proteus] --> phone[MovieBox phone app]
   app -- plays --> cdn[MovieBox CDN]
 ```
 
-## What it can't find
+## Titles the TV app doesn't list
 
 Some titles are in MovieBox's phone app and website search but in neither the TV app's search nor its browse list,
 though the TV app plays them by their id (30 Dec: "The Wedding Party" (2016), "Friends Sex and Games", "October 1").
-The phone app's API refuses Cloudflare (440) and US networks (403), and the website's API refuses Cloudflare (429), so
-Pithos can't search them from where it runs. In a sample of 278 titles, 3 were found this way only.
+In a sample of 278 titles, 3 were found this way only. The phone app's API refuses Cloudflare (440) and US networks
+(403), and the website's API refuses Cloudflare (429), so Pithos can't search them from where it runs.
+
+[Proteus](https://github.com/miraclx/proteus) can. It is a small relay you run on a computer of yours, on a network
+MovieBox answers. Give the Worker its address and secret, and when the TV app has no title of that name (or only a
+different film of it), Pithos asks MovieBox's phone app through Proteus for the title's id. Then it plays the title
+from the TV app as usual. Only that one search goes through your computer: playing never does, and once a title is
+found it is kept for 7 days like any other, so your computer is asked about each title once.
+
+    npx wrangler secret put PROTEUS_URL
+    npx wrangler secret put PROTEUS_SECRET
+
+Your computer may be asleep or off. Pithos waits for it about 4 seconds, then answers without the title, and the
+search carries on: if it finds the title, the next time someone opens it, it plays. A Proteus that doesn't answer
+at all is asked again next time. Without these two secrets Pithos works exactly as before, and a title the TV app
+doesn't list isn't found.
+
+The Workers log has one line for each title found this way (`"pithos":"phone"`) and one for each title found by
+neither (`"pithos":"miss"`). With a Proteus, the miss line also says why: the phone app hasn't it either (`none`),
+your computer took too long (`slow`), or it didn't answer or turned the secret away (`failed`).
 
 ## Plan B, if the TV app closes
 
