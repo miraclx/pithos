@@ -1,19 +1,22 @@
 {
   "name": "pithos",
   "private": true,
-  "version": "1.4.2",
+  "version": "2.0.0",
   "description": "Watch MovieBox films and series in Stremio, AIOStreams or AIOHub.",
   "type": "module",
   "license": "MIT OR Apache-2.0",
-  "repository": {"type": "git", "url": "git+https://github.com/miraclx/pithos.git"},
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/miraclx/pithos.git"
+  },
   "homepage": "https://github.com/miraclx/pithos#readme",
   "bugs": "https://github.com/miraclx/pithos/issues",
-  "engines": {"node": ">=20"},
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "test": "node test.mjs",
     "live": "node live.mjs",
-    "start": "node server.js",
-    "dev": "npx wrangler dev",
     "deploy": "npx wrangler deploy"
   }
 }

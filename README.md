@@ -1,140 +1,73 @@
 # Pithos
 
-[![MovieBox check](https://github.com/miraclx/pithos/actions/workflows/live.yml/badge.svg)](https://github.com/miraclx/pithos/actions/workflows/live.yml)
+Watch MovieBox films and series in Stremio, AIOStreams or AIOHub. Open a title, and Pithos lists MovieBox's copies of
+it, one per quality, best first. Each is a plain link your app plays straight from MovieBox.
 
-Watch MovieBox films and series in Stremio. Open a title, and Pithos lists MovieBox’s copies of it, one per quality,
-beside your other streams. It works anywhere that takes an addon link: Stremio, [AIOStreams](https://github.com/Viren070/AIOStreams),
-or a hub on [AIOHub](https://github.com/miraclx/aiohub).
+Add `https://pithos.miraclx.workers.dev/manifest.json` to Stremio, as a custom addon in AIOStreams, or under
+**+ Add a source by link** in AIOHub. There is nothing to set up.
 
-## Set it up
+## How it works
 
-The Pithos at [pithos.miraclx.workers.dev](https://pithos.miraclx.workers.dev) runs on Cloudflare, and MovieBox turns
-Cloudflare away. So it asks MovieBox through [Proteus](https://github.com/miraclx/proteus), on a computer of yours that
-MovieBox answers. Start Proteus there:
+For each title Pithos asks Cinemeta for the title's name, year, country and genres, then finds the title in MovieBox's
+TV app, then asks the app for its files. Nothing passes through Pithos but those answers.
 
-    cargo install --git https://github.com/miraclx/proteus
-    proteus
+MovieBox's search leaves out many titles it still plays, Lucifer and Silo among them, and often lists another title of the
+same name in place of the right one. When the search has no title of exactly that name from the same year or the next,
+Pithos looks in the app's browse list, filtered by kind, year, country and genre, and takes the exact name there. A film
+of that name from a year further off is served only when its length matches the film's running time, so a different film
+of the same name is not.
 
-```
-your secret   <a new random secret>   (saved to ~/.config/proteus/secret)
-your url      https://proteus.k3v9q2m7xh4d.opentunnel.xyz
-```
+Once found, a title's match is kept for 7 days in the Workers cache of each place Pithos runs, so asking for it again,
+or for another episode of the show, asks MovieBox only for files. A title not found is kept as not found for 12 hours.
 
-Open [pithos.miraclx.workers.dev/configure](https://pithos.miraclx.workers.dev/configure), paste both, and press
-**Check Proteus**:
+MovieBox keeps each audio language of a title as a title of its own. Pithos serves every one it lists, up to six, each
+labelled with its language, the original first, so each person's audio setting picks.
 
-<img alt="The Pithos setup page: Proteus URL and secret, Check Proteus, how video plays, and Make my install link" src="docs/configure.png" width="420">
+Each file is named like a release, "Elf (2003) English 1080p H264.mp4", so an aggregator can rank it: the name carries
+the file's audio language, its resolution and its codec. Each file also carries its length, and the original's files
+their subtitles in about 14 languages. A film's file carries its size in bytes too, so size limits and bitrate work on
+it. An episode's file goes out with no size: the TV app's download list holds only empty entries for a series (30 Dec),
+and its CDN refuses requests from Cloudflare's servers.
 
-```
-Proteus is ready: it took the secret and reached MovieBox.
-```
-
-Choose how video plays, press **Make my install link**, then **Install in Stremio**. For AIOStreams, add the link as a
-custom addon; for AIOHub, paste it under **+ Add a source by link**.
-
-The link carries your Proteus details, encrypted, and anyone holding it can play through your Proteus, so keep it to
-yourself. To change something later, open **Configure** on Pithos in Stremio.
-
-## How video plays
-
-**Through your Proteus** plays in every app, Stremio included. The video streams through the computer running Proteus
-as you watch: each part passes on as it arrives, and none of it is kept. Away from that computer’s network, its upload
-speed sets the quality you can play. Proteus 0.4.0 and later plays video by a tunnel of its own, so someone watching
-never holds up the next person opening a title.
+Pithos sends no headers for apps to add. The CDN answers 429 to a request with a Referer (30 Dec), so a player or proxy
+that adds one will not play.
 
 ```mermaid
 flowchart LR
-  app[Your app] --> proteus[Proteus] --> cdn[MovieBox]
+  app[Your app] -- streams? --> pithos[Pithos]
+  pithos --> cinemeta[Cinemeta]
+  pithos --> tv[MovieBox TV app]
+  app -- plays --> cdn[MovieBox CDN]
 ```
 
-**Straight from MovieBox** leaves that computer’s connection free. It plays in apps that send the Referer header
-MovieBox asks for, such as Odin.
+## What it can't find
 
-```mermaid
-flowchart LR
-  app[Odin] -- Referer --> cdn[MovieBox]
-```
+Some titles are in MovieBox's phone app and website search but in neither the TV app's search nor its browse list,
+though the TV app plays them by their id (30 Dec: "The Wedding Party" (2016), "Friends Sex and Games", "October 1").
+The phone app's API refuses Cloudflare (440) and US networks (403), and the website's API refuses Cloudflare (429), so
+Pithos can't search them from where it runs. In a sample of 278 titles, 3 were found this way only.
 
-## Run Pithos on your own computer
+## Plan B, if the TV app closes
 
-There, Pithos asks MovieBox itself, so you need no Proteus to play **Straight from MovieBox**:
-
-    git clone https://github.com/miraclx/pithos && cd pithos
-    CONFIG_KEY='a long random string you keep' node server.js
-
-```
-Pithos on http://127.0.0.1:8788
-```
-
-Open `http://127.0.0.1:8788/configure`, leave the Proteus fields blank, and make your link. Add a Proteus only to play
-through it. Pithos answers on that computer only; `PORT` changes the port.
-
-## Run your own Pithos on Cloudflare
-
-    git clone https://github.com/miraclx/pithos && cd pithos
-    npx wrangler deploy
-    openssl rand -base64 32 | npx wrangler secret put CONFIG_KEY
-
-Then open `https://pithos.<your-subdomain>.workers.dev/configure`. `CONFIG_KEY` encrypts every install link, so set it
-once: a new key turns every existing link off.
+Not built. The phone app's and the website's play answers have been a short stand-in clip since 25 Dec 2026. Others
+get past it in two ways: the real CDN address is in the stand-in's `signCookie` (its `urlprefix=`), and the phone
+app's download list (`resource`, with `isVip=true`) lists real files. Both need the phone app's API, so both need a
+network MovieBox answers, which Cloudflare isn't: a small relay that carries lookups only, never video.
 
 ## Know when MovieBox changes
 
-MovieBox changes how its apps fetch video every so often, and Pithos finds nothing until it catches up. Every six hours,
-GitHub plays a film and an episode for real, the way Pithos does, and the badge at the top turns red when a step breaks.
-The same check runs from any computer:
+Every six hours GitHub plays a film and an episode for real (`npm run live`) and the check turns red when a step
+breaks, or when a title's best file falls below the best MovieBox has had for it. `PITHOS_URL=<a deployed Pithos> npm
+run live` checks a deployed one.
 
-    npm run live
+## Run your own
 
-It follows each title from Stremio’s name for it to the first bytes of its video, and checks that the video is the
-title itself, and not the short stand-in clip MovieBox sometimes sends. It also fails when a title’s best file falls
-below the best MovieBox has had for it:
-
-```
-Elf (movie tt0319343), 3.4 s
-  ok    lookup   Cinemeta names it Elf (2003)
-  ok    token    visitor token from apig.inmoviebox.com
-  ok    search   22 results
-  ok    subject  "Elf", subject 5818215316253462312, page 4eQykofuNV6
-  ok    play     website: 0 files, 1 stand-in; TV app: 5 files; Pithos lists 5
-  ok    file     2160p · MP4 · H264: 206 video/mp4, 4348 MB, MP4, 1h36m, from bcdnt.hakunaymatata.com
-  ok    quality  2160p, as before
-```
-
-When a step breaks, it names that step and what MovieBox answered. When MovieBox turns away the network the check runs
-from, it says so, since MovieBox itself has not changed. MovieBox turns away some regions, GitHub’s among them, so the
-check can ask through your Proteus, the way Pithos on Cloudflare does:
-
-    PROTEUS_URL=https://proteus.example.opentunnel.xyz PROTEUS_SECRET=... npm run live
-
-GitHub’s run reads those two from the repository’s secrets.
-
-## Reference
-
-| Path | Serves |
-| ---- | ------ |
-| `/` | the landing page (`public/index.html`, served without running the Worker) |
-| `/configure` | the setup page |
-| `/manifest.json` | a manifest that sends Stremio to setup |
-| `/c/<link>/manifest.json` | your addon |
-| `/c/<link>/configure` | setup, filled in from your link |
-| `/healthz` | `ok` |
-
-- **The link** is your Proteus URL, secret and video choice, sealed with AES-256-GCM under SHA-256 of `CONFIG_KEY`.
-- **Each lookup** through Proteus is a link signed for one MovieBox URL, its method and its headers, good for five
-  minutes.
-- **Each video link** through Proteus is signed for one file, `GET` and `HEAD` only, good for a day. Stremio asks for
-  fresh ones when you open a title. An HLS or DASH video is signed for the folder its manifest sits in, so the manifest
-  and each segment beside it come through the same link, and Proteus rewrites any entry that points outside that
-  folder. A Proteus before v0.3.0 gets the HLS playlist’s own link with each entry signed by Proteus, and no DASH;
-  Pithos asks each Proteus which it is once an hour. Video links go to the video tunnel a Proteus names on its answers
-  (`Proteus-Video`, from v0.4.0), else to its URL.
-- **Stream responses** carry a `Server-Timing` header with the time each lookup stage took.
+    npx wrangler deploy
 
 ## Contributing
 
-Issues and pull requests welcome. Before a change, run `npm test` (no install needed, Node 20 or newer).
+Run `npm test` before a change (no install needed, Node 20 or newer).
 
 ## License
 
-MIT or Apache-2.0, at your option, unless a file says otherwise.
+MIT or Apache-2.0, at your option.

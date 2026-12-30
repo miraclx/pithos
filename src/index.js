@@ -1,66 +1,38 @@
-/* Pithos: a Stremio stream addon for MovieBox.
-   Each install link carries its own encrypted settings. On Cloudflare, which MovieBox turns away, lookups go through the
-   link's Proteus; elsewhere Pithos asks MovieBox itself. Video plays through Proteus (relay) or straight from the MovieBox
-   CDN with a Referer hint (direct). */
+/* Pithos: MovieBox films and series for Stremio, AIOStreams and AIOHub.
+   For each title it asks Cinemeta for the title's name, then MovieBox's TV app for the title (its search, then its browse
+   list) and for the title's files. Each file is a plain link to MovieBox's CDN that any app plays as it is (29 Dec 2026: any user agent or
+   none, no Referer, from any network, and a link fetched on one network plays on another). */
 
 const MANIFEST = {
   id: 'org.aiohub.pithos',
-  version: '1.4.2',
+  version: '2.0.0',
   name: 'Pithos',
   description: 'MovieBox streams for Stremio.',
   resources: ['stream'],
   types: ['movie', 'series'],
   idPrefixes: ['tt'],
   catalogs: [],
-  behaviorHints: {configurable: true, configurationRequired: false},
 };
 
-const MOBILE_HOSTS = ['https://api3.aoneroom.com', 'https://api4.aoneroom.com', 'https://api5.aoneroom.com', 'https://api6.aoneroom.com'];
-const TOKEN_HOST = 'https://apig.inmoviebox.com';
-const TOKEN_PATH = '/wefeed-mobile-bff/tab/ranking-list';
-const H5_BASE = 'https://h5-api.aoneroom.com/wefeed-h5api-bff';
-const SITE_HOST = 'moviebox01.com';
-const SITE_ORIGIN = `https://${SITE_HOST}`;
-const CDN_REFERER = 'https://moviebox01.com/';
-/* Since 24 Dec 2026 MovieBox's web API answers 403 "invalid request" to /detail and /subject/play unless the request
-   carries the header its own site sends: "h5sec" and a no-break space. That space must go out as the single byte 0xA0,
-   as fetch sends a header value (Latin-1); MovieBox refuses it as UTF-8 (C2 A0). */
-const SITE_GATE = 'h5sec\u00a0';
-const MOBILE_SECRET_B64 = '76iRl07s0xSN9jqmEWAt79EBJZulIQIsV64FZr2O';
-const MOBILE_UA = 'com.community.mbox.in/50020130 (Linux; U; Android 14; en_US; Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)';
-const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
-const PACKAGE = {package_name: 'com.community.mbox.in', version_name: '4.0.03.0920.03', version_code: 50020130};
-/* Since 25 Dec 2026 (between 02:25 and 11:00 UTC) the phone app's play-info and the website's /subject/play answer
-   every title with one 23-second stand-in clip (/other/2026/10/10/80da5272….mp4). The TV app's API still lists the
-   real files, as hxreborn/morphe-patches found on 24 Dec (TvFiles). It takes the phone app's signature with a TV app
-   identity and an anonymous visitor token. Its play-info/v2 gives 360p and 480p alone (its higher labels name the 480p
-   file); its first play-info, without /v2, gives a file of its own at each quality, up to 2160p (29 Dec, read from each
-   file's own header: Elf 1920×1080 and 3840×2160, Breaking Bad S1E1 1280×720 and 1920×1080). */
+/* MovieBox's TV app: its API checks each request's signature, made with the app's key, and needs no login (29 Dec). */
 const TV_HOST = 'https://tv.aoneroom.com';
-const TV_PACKAGE = {package_name: 'com.community.mbox.tv', version_code: 50040023};
+const APP_KEY = Uint8Array.from(atob('76iRl07s0xSN9jqmEWAt79EBJZulIQIsV64FZr2O'), ch => ch.charCodeAt(0));
 const TV_UA = 'Dalvik/2.1.0 (Linux; U; Android 11; BRAVIA 4K VH2 Build/RP1A.200720.011)';
-/* MovieBox's stand-ins: anything under two minutes, its /other/ notice files, and the clips other clients list. */
-const STAND_IN = /aoneroom\.com\/other\/|\/notice\.mp4|80da52722ee7de7a4303290af6783424|b164fbfb4347792950bdfbfb563d39d9|9a0461bc39da389663bf3dbb17091d3f|1c7de0bd3393702d9191801f15f88f8d/i;
-export const isStandIn = (entry, url) => STAND_IN.test(url) || (Number(entry.duration) > 0 && Number(entry.duration) < 120);
-/* MovieBox's visitor tokens, phone app's and TV app's alike, last 90 days (their own expiry, 29 Dec 2026). Kept for a day,
-   a lookup after a quiet spell finds one ready instead of waiting on a login through Proteus; one MovieBox refuses is
-   dropped for every link and minted again on the spot. */
-const TOKEN_MS = 24 * 60 * 60 * 1000, DOMAIN_MS = 60 * 60 * 1000;
-const WAIT = 7000;
-// The whole stream request, error stream included, answers inside 15 s (ANSWER), a common addon timeout in Stremio
-// clients and aggregators: 12 s of lookups, then, only when no call reached Proteus, 2 to 5 s to ask whether it is up.
-const BUDGET = 12000, ANSWER = 15000, PROBE = 2000, PROBE_MOST = 5000, LEAST = 300;
-const CACHE_MS = 5 * 60 * 1000, CACHE_MOST = 200;
-/* Map.set with a size bound: the stream cache is keyed per install link, and anyone can make links. */
-const keep = (map, key, value) => {
-  if (!map.has(key) && map.size >= CACHE_MOST) map.delete(map.keys().next().value);
-  map.set(key, value);
-  return value;
-};
-/* MovieBox turns away lookups from Cloudflare's network, so a link made on a Worker needs a Proteus. */
-const hostNeedsRelay = () => globalThis.navigator?.userAgent === 'Cloudflare-Workers';
+const TV_APP = {package_name: 'com.community.mbox.tv', version_code: 50040023};
 
-/* ---------- MD5 and HMAC-MD5 (Workers has no HMAC-MD5 in Web Crypto) ---------- */
+/* The whole answer inside 8 s: AIOStreams waits about 10. The three calls take about 1 s from Nigeria. */
+const BUDGET = 8000;
+const CACHE_MS = 5 * 60 * 1000, CACHE_MOST = 500;
+/* A title's match (its MovieBox title, its versions, Cinemeta's name) is kept 7 days in the Workers Cache API of each place
+   Pithos runs, so a title asked again skips Cinemeta, the search and the browse list: only its files are asked, and their
+   links re-sign hourly so they are never kept that long. A title not found is kept 12 hours. */
+const MATCH_S = 7 * 86400, NONE_S = 12 * 3600;
+/* A title's versions served, original first: each costs its own file calls. */
+const MOST_VERSIONS = 6;
+/* MovieBox's stand-ins: a short clip in place of the title (every title on its phone and web routes, 25 Dec 2026). */
+export const isStandIn = (file) => (Number(file.duration) > 0 && Number(file.duration) < 120) || /\/other\//.test(String(file.url));
+
+/* ---------- MD5 and HMAC-MD5 (Web Crypto has neither) ---------- */
 const SHIFT = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
 const K = Array.from({length: 64}, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0);
 const enc = (value) => value instanceof Uint8Array ? value : new TextEncoder().encode(String(value));
@@ -79,7 +51,8 @@ export function md5Bytes(input) {
     for (let i = 0; i < 16; i++) words[i] = view.getUint32(off + i * 4, true);
     let a = a0, b = b0, c = c0, d = d0;
     for (let i = 0; i < 64; i++) {
-      let f, g, round = i >> 4;
+      let f, g;
+      const round = i >> 4;
       if (round === 0) {f = (b & c) | (~b & d); g = i;}
       else if (round === 1) {f = (d & b) | (~d & c); g = (5 * i + 1) % 16;}
       else if (round === 2) {f = b ^ c ^ d; g = (3 * i + 5) % 16;}
@@ -96,373 +69,113 @@ export function md5Bytes(input) {
   return out;
 }
 export const md5Hex = (value) => hex(md5Bytes(value));
-
-function b64ToBytes(value) {return Uint8Array.from(atob(value), ch => ch.charCodeAt(0));}
-function bytesToB64(bytes) {let text = ''; for (const byte of bytes) text += String.fromCharCode(byte); return btoa(text);}
-function bytesToB64url(bytes) {return bytesToB64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');}
-function b64urlToBytes(value) {const b64 = String(value).replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - String(value).length % 4) % 4); return b64ToBytes(b64);}
-
-/* ---------- configuration (stateless, encrypted in the install URL) and relay signing ---------- */
-const privateIpv4 = host => {
-  const parts = host.split('.').map(Number);
-  if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) return true;
-  const [a, b, c] = parts;
-  return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
-    || (a === 192 && b === 168) || (a === 192 && b === 0 && c === 0) || a >= 224;
-};
-const privateIpv6 = host => {
-  const h = host.replace(/^\[|\]$/g, '').toLowerCase();
-  return h === '::' || h === '::1' || h.startsWith('::ffff:') || /^f[cd]/.test(h) || /^fe[89ab]/.test(h);
-};
-/* A relay base URL: https, no credentials/query/fragment; localhost or private IPs only when the deployment explicitly allows it. */
-export function cleanRelayUrl(value, {allowLocal = false} = {}) {
-  if (typeof value !== 'string' || value.length > 500) return null;
-  let url; try {url = new URL(value.trim());} catch {return null;}
-  if (url.username || url.password || url.search || url.hash || !url.hostname) return null;
-  const host = url.hostname.toLowerCase();
-  const local = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
-  if (url.protocol !== 'https:' && !(allowLocal && local && url.protocol === 'http:')) return null;
-  if (!allowLocal) {
-    if (local || host.endsWith('.local') || host.endsWith('.internal')) return null;
-    if (/^\d+\.\d+\.\d+\.\d+$/.test(host) && privateIpv4(host)) return null;
-    if (host.includes(':') && privateIpv6(host)) return null;
-  }
-  return url.toString().replace(/\/+$/, '');
-}
-/* Config: {videoMode, relayUrl?, relaySecret?}. Relay is needed for lookup on hosts MovieBox blocks (Cloudflare Workers) and for
-   video relay; standalone Node needs neither and uses direct mode. */
-export function cleanConfig(value, {allowLocal = false, requireRelay = false} = {}) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const rawUrl = typeof value.relayUrl === 'string' ? value.relayUrl.trim() : '';
-  const rawSecret = typeof value.relaySecret === 'string' ? value.relaySecret : '';
-  if (!!rawUrl !== !!rawSecret) return null;
-  let relayUrl = '', relaySecret = '';
-  if (rawUrl) {
-    const cleanUrl = cleanRelayUrl(rawUrl, {allowLocal});
-    if (!cleanUrl || rawSecret.length > 1024 || /[\u0000-\u001f]/.test(rawSecret)) return null;
-    relayUrl = cleanUrl; relaySecret = rawSecret;
-  }
-  const videoMode = value.videoMode === undefined ? (relayUrl ? 'relay' : 'direct') : value.videoMode;
-  if (videoMode !== 'direct' && videoMode !== 'relay') return null;
-  if ((videoMode === 'relay' || requireRelay) && !relayUrl) return null;
-  return {videoMode, ...(relayUrl ? {relayUrl, relaySecret} : {})};
-}
-const configKey = async (env) => {
-  const raw = typeof env?.CONFIG_KEY === 'string' ? env.CONFIG_KEY : '';
-  if (!raw) return null;
-  const digest = await crypto.subtle.digest('SHA-256', enc(raw));
-  return crypto.subtle.importKey('raw', digest, {name: 'AES-GCM'}, false, ['encrypt', 'decrypt']);
-};
-export async function sealConfig(env, config) {
-  const clean = cleanConfig(config);
-  if (!clean) throw new Error('invalid configuration');
-  const key = await configKey(env); if (!key) throw new Error('CONFIG_KEY is not set');
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const sealed = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-GCM', iv}, key, enc(JSON.stringify({v: 1, ...clean}))));
-  const out = new Uint8Array(12 + sealed.length); out.set(iv); out.set(sealed, 12);
-  return bytesToB64url(out);
-}
-export async function openConfig(env, token) {
-  if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{20,4096}$/.test(token)) return null;
-  const key = await configKey(env).catch(() => null); if (!key) return null;
-  try {
-    const bytes = b64urlToBytes(token);
-    if (bytes.length < 12 + 16) return null;
-    const plain = await crypto.subtle.decrypt({name: 'AES-GCM', iv: bytes.subarray(0, 12)}, key, bytes.subarray(12));
-    const got = JSON.parse(new TextDecoder().decode(plain));
-    if (!got || got.v !== 1) return null;
-    return cleanConfig(got);
-  } catch {return null;}
-}
-export const configContext = (config, cacheKey, setupUrl) => ({
-  cacheKey, setupUrl, videoMode: config.videoMode, deadline: Date.now() + BUDGET,
-  relay: config.relayUrl ? {url: config.relayUrl, secret: config.relaySecret} : null,
-  trouble: '', late: false, // what went wrong on the way, for the error stream
-  videoUrl: '', // the Proteus video tunnel's URL, from its answers this request; video links go there when it has one
-  heard: false, // whether Proteus itself answered any call this request: then it is up, whatever failed after
-  answerBy: Date.now() + ANSWER,
-});
-/* Milliseconds this call may take: its own timeout, cut to what is left of the request's budget. */
-const timeLeft = (ctx, want) => Math.min(want, (ctx.deadline ?? Infinity) - Date.now());
-/* The live check (live.mjs) sets ctx.watch to see a copy of each answer the flow gets, or the error, as it happens. */
-function watched(ctx, url, pending) {
-  if (typeof ctx.watch !== 'function') return pending;
-  return pending.then(res => {ctx.watch(url, res.clone()); return res;}, error => {ctx.watch(url, null, error); throw error;});
-}
-const sha256B64url = async (text) => bytesToB64url(new Uint8Array(await crypto.subtle.digest('SHA-256', enc(text))));
-/* Proteus capabilities: base64url(JSON claim) + '.' + base64url(HMAC-SHA256(secret, body)). Matches vectors/capability.json. */
-export async function signCapability(secret, claim) {
-  const body = bytesToB64url(enc(JSON.stringify(claim)));
-  const key = await crypto.subtle.importKey('raw', enc(secret), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
-  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc(body)));
-  return `${body}.${bytesToB64url(sig)}`;
-}
-/* Proteus's own one-line answers (proteus src/main.rs: Denied, upstream_failed, signed_body, method_not_allowed). */
-const PROTEUS_SAYS = new Set(['malformed', 'bad signature', 'bad payload', 'no target', 'expired', 'bad method', 'bad header', 'bad rewrite', 'bad prefix', 'bad path', 'unknown field', 'target not allowed', 'body mismatch', 'body too large', 'body unreadable', 'method not allowed', 'target timed out', 'target unreachable']);
-/* Whether an answer through the relay URL came from Proteus: a success or a JSON body (MovieBox's answer, relayed), or
-   one of Proteus's own refusals. A gateway's error page (a tunnel or proxy in front of a stopped Proteus) is none of
-   these, so it leaves the question to the health probe. */
-const fromProteus = (res, said) => res.status < 400 || /json/i.test(res.headers.get('content-type') ?? '') || PROTEUS_SAYS.has(said);
-/* Fetch a MovieBox URL, through the person's Proteus when they have one. Each signed link allows this exact URL, method,
-   headers and (for a body) its SHA-256, for five minutes. Notes a refused secret or an expired claim on ctx. */
-async function relayFetch(ctx, url, {method = 'GET', headers: given, body, timeout = WAIT} = {}) {
-  const ms = timeLeft(ctx, timeout);
-  if (ms < LEAST) {ctx.late = true; throw new Error('out of time');}
-  const signal = AbortSignal.timeout(ms);
-  method = method.toUpperCase();
-  if (!ctx.relay) return watched(ctx, url, fetch(url, {method, headers: given, body, signal}));
-  const headers = {};
-  if (given) for (const [name, value] of new Headers(given)) headers[name] = value;
-  const claim = {u: url, m: method, h: headers, exp: Math.floor(Date.now() / 1000) + 300};
-  if (body !== undefined && body !== null) claim.b = await sha256B64url(body);
-  const cap = await signCapability(ctx.relay.secret, claim);
-  const res = await watched(ctx, url, fetch(`${ctx.relay.url}/s/${cap}`, {method, body, signal}));
-  const said = res.status >= 400 ? (await res.clone().text().catch(() => '')).trim() : '';
-  if (res.status === 403 && said === 'bad signature') ctx.trouble = 'secret';
-  else if (res.status === 403 && said === 'expired') ctx.trouble = 'clock';
-  // A Proteus that refuses a header MovieBox now needs (SITE_GATE: a byte outside ASCII) predates sending it.
-  if (res.status === 400 && said === 'bad header') ctx.trouble = 'update';
-  if (fromProteus(res, said)) ctx.heard = true;
-  // Proteus 0.4.0 names its video tunnel on every answer it relays, and never passes on a target's header of that name.
-  const video = cleanRelayUrl(res.headers.get('proteus-video') ?? '');
-  if (video) ctx.videoUrl = video;
-  return res;
-}
 export function hmacMd5B64(key, message) {
   const k = key.length > 64 ? md5Bytes(key) : key, data = enc(message);
   const inner = new Uint8Array(64 + data.length), outer = new Uint8Array(64 + 16);
   for (let i = 0; i < 64; i++) {const byte = k[i] ?? 0; inner[i] = byte ^ 0x36; outer[i] = byte ^ 0x5c;}
   inner.set(data, 64); outer.set(md5Bytes(inner), 64);
-  return bytesToB64(md5Bytes(outer));
-}
-const SECRET = b64ToBytes(MOBILE_SECRET_B64);
-
-/* ---------- MovieBox mobile API ---------- */
-let deviceId = '';
-const device = () => deviceId ||= Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
-let adId = '';
-const gaid = () => adId ||= crypto.randomUUID();
-const streamCache = new Map();
-/* Anonymous MovieBox values every install link can share (visitor tokens, the player domain): this isolate's Map first,
-   then Cloudflare's cache for the colo, so a fresh isolate or another person's link skips the login (25 Dec 2026). Node
-   has no caches, so there the Map alone serves. Never per-person data: relay secrets and signed links stay out. */
-const SHARED_URL = 'https://shared.pithos/moviebox/', sharedMap = new Map();
-const sharedCache = () => globalThis.caches?.default ?? null;
-async function sharedGet(name) {
-  const hit = sharedMap.get(name);
-  if (hit && hit.until > Date.now()) return hit.value;
-  const res = await sharedCache()?.match(SHARED_URL + name).catch(() => null);
-  const got = res ? await res.json().catch(() => null) : null;
-  if (!got?.value || !(got.until > Date.now())) return null;
-  sharedMap.set(name, got);
-  return got.value;
-}
-async function sharedPut(name, value, ms) {
-  const entry = {value, until: Date.now() + ms};
-  sharedMap.set(name, entry);
-  await sharedCache()?.put(SHARED_URL + name, new Response(JSON.stringify(entry), {headers: {'content-type': 'application/json', 'cache-control': `max-age=${Math.ceil(ms / 1000)}`}})).catch(() => {});
-  return value;
-}
-async function sharedDrop(name) {
-  sharedMap.delete(name);
-  await sharedCache()?.delete(SHARED_URL + name).catch(() => {});
+  let text = ''; for (const byte of md5Bytes(outer)) text += String.fromCharCode(byte);
+  return btoa(text);
 }
 
-function canonical(method, accept, contentType, path, pairs, body, ts) {
-  const sorted = pairs.slice().sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
-  const query = sorted.map(([key, value]) => `${key}=${value}`).join('&');
-  return [method.toUpperCase(), accept, contentType, body === null ? '' : String(enc(body).length), String(ts), body === null ? '' : md5Hex(body), query ? `${path}?${query}` : path].join('\n');
+/* ---------- MovieBox's TV API ---------- */
+/* One made-up TV per isolate, made on its first call (Workers allow no random values at load). */
+let tvInfo = '';
+const clientInfo = () => tvInfo ||= JSON.stringify({device_id: hex(crypto.getRandomValues(new Uint8Array(16))), os_version: '11', gaid: crypto.randomUUID(), ...TV_APP});
+/* The signature MovieBox checks: method, accept, content type, an empty body, the time, and the path with its query sorted. */
+export function tvSignature(path, params, ts) {
+  const query = Object.entries(params).map(([key, value]) => [key, String(value)]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    .map(([key, value]) => `${key}=${value}`).join('&');
+  const canonical = ['GET', 'application/json', 'application/json', '', String(ts), '', query ? `${path}?${query}` : path].join('\n');
+  return `${ts}|2|${hmacMd5B64(APP_KEY, canonical)}`;
 }
-
-// tv: sign as MovieBox's TV app does (plain JSON type, its own short client info, no client status).
-async function mobileRequest(ctx, host, path, {method = 'GET', params = null, body = null, token = null, timeout = WAIT, tv = false} = {}) {
-  const pairs = Object.entries(params ?? {}).filter(([, value]) => value !== undefined && value !== null).map(([key, value]) => [key, String(value)]);
-  const query = pairs.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
-  const url = `${host}${path}${query ? `?${query}` : ''}`;
-  const bodyText = body === null ? null : JSON.stringify(body);
-  const accept = 'application/json', contentType = bodyText === null || tv ? 'application/json' : 'application/json; charset=utf-8';
+/* One GET to the TV API: its data, or an error naming what MovieBox answered. ctx.said keeps each answer, for the log. */
+async function tv(ctx, path, params, quiet = false) {
+  const ms = ctx.deadline - Date.now();
+  if (ms < 300) throw new Error('out of time');
   const ts = Date.now();
-  const signature = `${ts}|2|${hmacMd5B64(SECRET, canonical(method, accept, contentType, path, pairs, bodyText, ts))}`;
-  const info = tv ? {device_id: device(), os_version: '11', gaid: gaid(), ...TV_PACKAGE}
-    : {...PACKAGE, os: 'android', os_version: '14', device_id: device(), install_store: 'official', brand: 'google', model: 'Pixel 8', system_language: 'en', net: 'NETWORK_WIFI', region: 'NG', timezone: 'Africa/Lagos', sp_code: ''};
-  const headers = {
-    Accept: accept, 'Content-Type': contentType,
-    'x-client-token': `${ts},${md5Hex(String(ts).split('').reverse().join(''))}`,
-    'x-tr-signature': signature,
-    'User-Agent': tv ? TV_UA : MOBILE_UA,
-    'x-client-info': JSON.stringify(info),
-    ...(tv ? {} : {'x-client-status': '0'}),
-  };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await relayFetch(ctx, url, {method, headers, body: bodyText ?? undefined, timeout});
-  let json = null;
-  try {json = await res.json();} catch {json = null;}
-  let nextToken = null;
-  try {nextToken = JSON.parse(res.headers.get('x-user') || '{}').token || null;} catch {nextToken = null;}
-  return {status: res.status, json, token: nextToken, raw: res};
+  const query = Object.entries(params).map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`).join('&');
+  const res = await fetch(`${TV_HOST}${path}?${query}`, {
+    headers: {
+      Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': TV_UA,
+      'x-client-token': `${ts},${md5Hex(String(ts).split('').reverse().join(''))}`,
+      'x-tr-signature': tvSignature(path, params, ts),
+      'x-client-info': clientInfo(),
+    },
+    signal: AbortSignal.timeout(ms),
+  });
+  const json = await res.json().catch(() => null);
+  if (!quiet) ctx.said.push(`${path.split('/').pop()} ${res.status}${json && json.code !== 0 ? ` code ${json.code} ${String(json.message ?? '').slice(0, 40)}` : ''}`);
+  if (res.status !== 200 || json?.code !== 0) throw new Error(`MovieBox answered ${res.status}`);
+  return json.data ?? {};
+}
+const search = async (ctx, keyword, isMovie) => (await tv(ctx, '/wefeed-tv-bff/search/result', {keyword, page: 1, perPage: 20, subjectType: isMovie ? 1 : 2})).items ?? [];
+/* MovieBox's search leaves out many titles its TV app still plays (29 Dec: 42 of 105 titles from its own charts, Lucifer, Silo
+   and Emily in Paris among them, with or without a sign-in; its phone app and website search leave out the same). Its browse
+   list has them, filtered by kind, year, country and genre, newest first, a few hundred to a list. So a title the search
+   misses is looked for there: in each of its genres (up to 3), 4 pages of 50, all at once. */
+const COUNTRIES = new Set('United States,United Kingdom,Korea,Japan,Bangladesh,China,Egypt,France,Germany,India,Indonesia,Iraq,Italy,Ivory Coast,Kenya,Lebanon,Mexico,Morocco,Nigeria,Pakistan,Philippines,Russia,Saudi Arabia,South Africa,Spain,Syria,Thailand,Malaysia,Turkey'.split(','));
+const GENRES = new Set('Crime,Action,Comedy,Thriller,Adventure,Animation,Biography,Documentary,Drama,Family,Fantasy,Film-Noir,Game-Show,History,Horror,Music,Musical,Mystery,News,Reality-TV,Romance,Sci-Fi,Short,Sport,Talk-Show,War,Western'.split(','));
+export const yearList = (year) => {const y = Number(year); return !y ? null : y >= 2020 ? String(y) : y >= 1980 ? `${Math.floor(y / 10) * 10}s` : 'Other';};
+export function browseAsks(meta, isMovie) {
+  const year = yearList(meta.year), base = {channelId: isMovie ? 1 : 2, sort: 'Latest', perPage: 50, ...(year ? {year} : {}), ...(COUNTRIES.has(meta.country) ? {country: meta.country} : {})};
+  const genres = (meta.genres ?? []).filter(genre => GENRES.has(genre)).slice(0, 3);
+  return (genres.length ? genres.map(genre => ({...base, genre})) : [base]).flatMap(slice => [1, 2, 3, 4].map(page => ({...slice, page})));
+}
+async function browse(ctx, meta, isMovie) {
+  const pages = await Promise.all(browseAsks(meta, isMovie).map(params => tv(ctx, '/wefeed-tv-bff/filter/list', params, true).then(data => data.items ?? [], () => null)));
+  ctx.said.push(`browse ${pages.filter(Boolean).length}/${pages.length}`);
+  return pages.flatMap(page => page ?? []);
+}
+/* A title's versions: MovieBox keeps each audio as its own title (dub-info: "Original Audio" en, "Hindi dub" hi, and "English
+   sub", the original audio with subtitles, type 1). Each names its language by code. */
+const versionsOf = async (ctx, subjectId) => (await tv(ctx, '/wefeed-tv-bff/subject/dub-info', {subjectId}).catch(() => ({}))).items ?? [];
+/* A title's files with what MovieBox says of each, read from its API only (no file is read):
+   - size: play-info gives none. For a film, the app's download list (subject/resource) has each file's size and subtitles under
+     the same resourceId (30 Dec: Elf's five sizes there are the CDN's own byte counts). For an episode that list holds only
+     placeholders, so it isn't asked, and an episode goes out with no size.
+   - subtitles: an episode's come from stream-captions, one call a file, all at once. Each link lasts 7 days (its CloudFront policy). */
+async function filesOf(ctx, subjectId, season, episode) {
+  const film = !season && !episode;
+  const [play, listed] = await Promise.all([
+    tv(ctx, '/wefeed-tv-bff/subject/play-info', {subjectId, se: season, ep: episode}),
+    film ? tv(ctx, '/wefeed-tv-bff/subject/resource', {subjectId, se: 0, ep: 0}, true).catch(() => null) : null,
+  ]);
+  const files = play.resources ?? [], byId = new Map((listed?.items ?? []).map(item => [String(item.resourceId), item]));
+  const captions = film ? files.map(file => byId.get(String(file.resourceId))?.captions ?? [])
+    : await Promise.all(files.map(file => tv(ctx, '/wefeed-tv-bff/subject/stream-captions', {subjectId, streamId: file.resourceId, se: season, ep: episode}, true).then(data => data.captions ?? [], () => [])));
+  const out = files.map((file, n) => ({...file, size: Number(byId.get(String(file.resourceId))?.size) || 0, captions: captions[n]}));
+  ctx.said.push(`files ${out.length} sized ${out.filter(file => file.size).length} subtitled ${out.filter(file => file.captions.length).length}`);
+  return out;
 }
 
-// The ways to a token: the ranking list on its own host, and each API host's tab list.
-const TOKEN_WAYS = [
-  [TOKEN_HOST, TOKEN_PATH, {tabId: 0, categoryType: '4516404531735022304', page: 1, perPage: 1}],
-  ...MOBILE_HOSTS.map(host => [host, '/wefeed-mobile-bff/tab-operating', {page: 1, tabId: 0, version: ''}]),
-];
-// force: MovieBox refused the shared token, so drop it for every link and mint another.
-async function mobileToken(ctx, force = false) {
-  if (force) await sharedDrop('mobile-token');
-  else {const cached = await sharedGet('mobile-token'); if (cached) return cached;}
-  if (timeLeft(ctx, WAIT) < LEAST) {ctx.late = true; return null;}
-  // Every way at once, and the first token wins: one by one, a host that hangs held the next for its whole 7 s, and the
-  // ranking list alone took up to 5 s through Proteus (29 Dec 2026).
-  const token = await Promise.any(TOKEN_WAYS.map(async ([host, path, params]) => {
-    const got = await mobileRequest(ctx, host, path, {params});
-    if (!got.token) throw new Error('no token');
-    return got.token;
-  })).catch(() => null);
-  return token ? sharedPut('mobile-token', token, TOKEN_MS) : null;
-}
-
-async function mobileApi(ctx, path, options = {}) {
-  let token = options.token ?? await mobileToken(ctx);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const hosts = options.hosts ?? MOBILE_HOSTS;
-    for (let h = 0; h < hosts.length; h++) {
-      const host = hosts[(h + (options.ring ?? 0)) % hosts.length];
-      if (timeLeft(ctx, WAIT) < LEAST) {ctx.late = true; return null;}
-      try {
-        const got = await mobileRequest(ctx, host, path, {...options, token});
-        if (got.status === 407 || got.status === 441 || got.status === 401) {
-          if (attempt === 0) {token = await mobileToken(ctx, true); break;}
-        }
-        if (got.status === 200 && got.json?.data) return got.json.data;
-        if (got.status === 200) return got.json;
-      } catch { /* try the next host */ }
-    }
-    if (attempt === 1) break;
-  }
-  return null;
-}
-
-export async function searchMovieBox(ctx, keyword) {
-  const data = await mobileApi(ctx, '/wefeed-mobile-bff/subject-api/search/v2', {method: 'POST', body: {page: 1, perPage: 20, keyword, restrictKid: 1}});
-  if (!data) return null; // every host failed: no answer, unlike an empty result
-  const groups = data.results ?? data.items ?? [];
-  if (!Array.isArray(groups)) return [];
-  const out = [];
-  for (const group of groups) {
-    if (Array.isArray(group?.subjects)) out.push(...group.subjects);
-    else if (group?.subjectId) out.push(group);
-  }
-  return out.filter(item => item && typeof item === 'object');
-}
-
-/* ---------- MovieBox TV API ---------- */
-async function tvToken(ctx, force = false) {
-  if (force) await sharedDrop('tv-token');
-  else {const cached = await sharedGet('tv-token'); if (cached) return cached;}
-  const got = await mobileRequest(ctx, TV_HOST, '/wefeed-tv-bff/user/visitor-login', {method: 'POST', body: {}, tv: true, timeout: 5000});
-  const token = got.status === 200 ? got.json?.data?.token : null;
-  return typeof token === 'string' && token ? sharedPut('tv-token', token, TOKEN_MS) : null;
-}
-/* The TV app's files for one title or episode as play data, or null when both calls failed: its first play-info, which
-   has every quality as a file of its own (up to 2160p), else play-info/v2 (360p and 480p). Several qualities can name one
-   file (v2 named Elf's 480p to 2160p by the same 480p file on 25 Dec), so each file keeps its lowest label. */
-const TV_PLAY_PATHS = ['/wefeed-tv-bff/subject/play-info', '/wefeed-tv-bff/subject/play-info/v2'];
-async function tvPlay(ctx, subjectId, season, episode, token) {
-  let said = null;  // a stand-in answer, kept so the caller can say MovieBox sent one
-  for (const path of TV_PLAY_PATHS) {
-    const got = await tvPlayAt(ctx, path, subjectId, season, episode, token).catch(() => null);
-    if (got && got.streams.some(entry => !isStandIn(entry, String(entry.url ?? '')))) return got;
-    said ??= got;
-  }
-  return said;
-}
-async function tvPlayAt(ctx, path, subjectId, season, episode, token) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const got = await mobileRequest(ctx, TV_HOST, path, {params: {subjectId, se: season, ep: episode}, token, tv: true});
-    if ((got.status === 401 || got.status === 407 || got.status === 441) && attempt === 0) {token = await tvToken(ctx, true).catch(() => null); continue;}
-    if (got.status !== 200 || !got.json) return null;
-    const height = (file) => Number(/(\d{3,4})/.exec(String(file?.resolution ?? ''))?.[1] ?? 0);
-    const files = Array.isArray(got.json.data?.resources) ? got.json.data.resources.slice().sort((a, b) => height(a) - height(b)) : [];
-    return {streams: files.map(file => ({...file, format: 'MP4'}))};
-  }
-  return null;
-}
-
-/* ---------- MovieBox web BFF ---------- */
-function webHeaders(token, referer) {
-  const headers = {
-    'User-Agent': WEB_UA, Accept: 'application/json',
-    'X-Client-Info': JSON.stringify({timezone: 'Africa/Lagos'}), 'X-Request-Lang': 'en',
-    Referer: referer || `${SITE_ORIGIN}/`, Origin: SITE_ORIGIN, 'x-fetc-url': SITE_GATE,
-  };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  return headers;
-}
-
-async function webGet(ctx, path, {token = null, referer = null, timeout = WAIT} = {}) {
-  const res = await relayFetch(ctx, `${H5_BASE}${path}`, {headers: webHeaders(token, referer), timeout});
-  let json = null;
-  try {json = await res.json();} catch {json = null;}
-  let nextToken = token;
-  try {const user = JSON.parse(res.headers.get('x-user') || '{}'); if (user?.token) nextToken = user.token;} catch { /* keep */ }
-  return {status: res.status, json, token: nextToken};
-}
-
-async function playerDomain(ctx, token) {
-  const cached = await sharedGet('player-domain');
-  if (cached) return cached;
-  try {
-    const got = await webGet(ctx, '/media-player/get-domain', {token, timeout: 5000});
-    const data = got.json?.data, domain = typeof data === 'string' && /^https?:\/\//.test(data) ? data.replace(/\/+$/, '') : null;
-    if (domain) return sharedPut('player-domain', domain, DOMAIN_MS);
-  } catch { /* fall through */ }
-  return SITE_ORIGIN;
-}
-
-async function cinemeta(ctx, type, id) {
-  const base = String(id).split(':')[0];
-  const kind = type === 'series' ? 'series' : 'movie';
-  const url = `https://v3-cinemeta.strem.io/meta/${kind}/${encodeURIComponent(base)}.json`;
-  const res = await watched(ctx, url, fetch(url, {redirect: 'follow', headers: {'User-Agent': 'Pithos/1.1'}, signal: AbortSignal.timeout(Math.max(LEAST, timeLeft(ctx, WAIT)))}));
-  if (!res.ok) return null;
-  const json = await res.json().catch(() => null), meta = json?.meta;
+async function cinemeta(ctx, type, imdbId) {
+  const res = await fetch(`https://v3-cinemeta.strem.io/meta/${type}/${imdbId}.json`, {signal: AbortSignal.timeout(Math.max(300, ctx.deadline - Date.now()))});
+  ctx.said.push(`cinemeta ${res.status}`);
+  const meta = res.ok ? (await res.json().catch(() => null))?.meta : null;
   if (!meta?.name) return null;
-  const release = String(meta.releaseInfo ?? meta.year ?? '');
-  return {name: String(meta.name), year: /(19|20)\d{2}/.exec(release)?.[0] ?? null};
+  return {name: String(meta.name), year: /(19|20)\d{2}/.exec(String(meta.releaseInfo ?? meta.year ?? ''))?.[0] ?? null,
+    genres: Array.isArray(meta.genres) ? meta.genres.map(String) : [], country: String(meta.country ?? '').split(',')[0].trim(),
+    minutes: Number(/(\d+)\s*min/.exec(String(meta.runtime ?? ''))?.[1]) || 0};
 }
 
 /* ---------- title matching ---------- */
 const STOP = new Set(['the', 'a', 'an', 'of', 'and', 'les', 'le', 'la', 'des', 'de', 'du', 'un', 'une', 'version', 'francaise', 'française', 'vf', 'vostfr', 'film', 'movie', 'serie', 'série', 'season', 'saison', 'part', 'partie', 'chapter', 'chapitre']);
-const stripTitle = (value) => String(value ?? '')
+export const stripTitle = (value) => String(value ?? '')
   .replace(/\[[^\]]*\]/g, ' ').replace(/\([^)]*\)/g, ' ')
   .replace(/\bS\d+(?:\s*-\s*S\d+)?\b/gi, ' ').replace(/\bSaison\s*\d+\b/gi, ' ')
   .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-const tokens = (value) => new Set(stripTitle(value).split(' ').filter(word => word && !STOP.has(word) && !/^(?:s\d+|\d+)$/.test(word)));
-const numTokens = (value) => new Set((stripTitle(value).match(/\b\d+\b/g) ?? []));
-/* A title's page on the site, /detail/<slug>. MovieBox's search stopped naming it (detailUrl empty since 24 Dec), but the
-   site takes the subjectId in base 62, lowest digit first, as the slug: its own pages are "<title>-<that>". */
-const B62 = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
-const slugOf = (subjectId) => {
-  if (!/^\d{1,20}$/.test(String(subjectId ?? ''))) return '';
-  let rest = BigInt(subjectId), out = '';
-  for (; rest > 0n; rest /= 62n) out += B62[Number(rest % 62n)];
-  return out;
-};
-const detailPathOf = (item) => {
-  const url = String(item?.detailUrl || item?.playUrl?.playUrl || '');
-  const found = /(?:detail|movies)\/([^/?#]+)/.exec(url);
-  return found && found[1] && !/^(?:detail|movies)$/.test(found[1]) ? found[1] : slugOf(item?.subjectId);
-};
+const wordsOf = (value) => new Set(stripTitle(value).split(' ').filter(word => word && !STOP.has(word) && !/^(?:s\d+|\d+)$/.test(word)));
+const numbersOf = (value) => new Set(stripTitle(value).match(/\b\d+\b/g) ?? []);
 
+/* The search result that is this title: most of its words, the same numbers, the same kind, the nearest year. */
 export function pickCandidate(items, wantedTitle, wantedYear, isMovie) {
-  const want = tokens(wantedTitle), wantNums = numTokens(wantedTitle);
+  const want = wordsOf(wantedTitle), wantNums = numbersOf(wantedTitle);
   if (!want.size) return null;
   let best = null, bestScore = 0;
   for (const item of items) {
-    if (!item || (isMovie ? item.subjectType !== 1 : item.subjectType !== 2)) continue;
-    const cand = tokens(item.title), nums = numTokens(item.title);
-    if (!cand.size) continue;
+    if (!item || item.subjectType !== (isMovie ? 1 : 2)) continue;
+    const cand = wordsOf(item.title), nums = numbersOf(item.title);
     let inter = 0; for (const word of want) if (cand.has(word)) inter++;
     if (!inter) continue;
     const inWant = inter / want.size, inCand = inter / cand.size;
@@ -472,427 +185,180 @@ export function pickCandidate(items, wantedTitle, wantedYear, isMovie) {
     let score = inWant * 60 + inCand * 20;
     if (normWant === normCand) score += 60;
     else if (normCand.startsWith(normWant) || normWant.startsWith(normCand)) score += 10;
-    const year = /(19|20)\d{2}/.exec(String(item.releaseDate ?? item.season ?? ''))?.[0];
+    const year = /(19|20)\d{2}/.exec(String(item.releaseDate ?? ''))?.[0];
     if (wantedYear && year) {
       const diff = Math.abs(Number(year) - Number(wantedYear));
+      // A title that is only like this one ("National Lampoon's Vacation" for "National Lampoon's Christmas Vacation", "Attack on
+      // Titan: Junior High" for "Attack on Titan") counts only from the same year or the next (29 Dec).
+      if (normWant !== normCand && diff > 1) continue;
       if (diff === 0) score += 30; else if (diff <= 1) score += 12; else if (diff > 6) score -= 20;
     }
     if (item.hasResource === false) score -= 8;
-    if (detailPathOf(item)) score += 15; else score -= 10;
+    if (dubOf(item.title)) score -= 5;
     if (score > bestScore) {bestScore = score; best = item;}
   }
-  return bestScore >= 30 ? best : null;
+  return bestScore >= 15 ? best : null;
 }
 
-/* ---------- play response to Stremio streams ---------- */
-function formatSize(value) {
-  const n = Number(String(value ?? '').trim());
-  if (!Number.isFinite(n) || n <= 0) return /^[\d.,]+\s*(?:TB|GB|MB|KB)$/i.test(String(value ?? '').trim()) ? String(value).trim() : '';
-  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2).replace(/\.?0+$/, '')} GB`;
-  return `${Math.max(1, Math.round(n / 1024 ** 2))} MB`;
-}
-
-/* Each playable entry of one play answer with its URL and the format its list implies. */
-export function entriesOf(playData) {
-  const out = [];
-  for (const [list, format] of [[playData?.streams, 'MP4'], [playData?.hls, 'HLS'], [playData?.dash, 'DASH']]) {
-    for (const entry of Array.isArray(list) ? list : []) {
-      if (!entry || typeof entry !== 'object' || entry.vipLocked) continue;
-      const url = entry.url || entry.playUrl || entry.resourceLink || entry.streamUrl;
-      if (typeof url === 'string' && /^https?:\/\//i.test(url)) out.push([entry, url, format]);
-    }
-  }
-  return out;
-}
-const standIns = (playData) => entriesOf(playData).filter(([entry, url]) => isStandIn(entry, url)).length;
-/* Streams from play answers, each {data, referer}: the website's CDN wants its Referer, while the TV app's CDN answers
-   429 to that Referer (25 Dec) and is sent none. */
-function candidateStreams(sources, {isSeries = false, season = 0, episode = 0} = {}) {
-  const streams = [];
-  const add = (entry, url, fallbackFormat, referer) => {
-    if (isStandIn(entry, url)) return;
-    const resolution = /(\d{3,4})/.exec(String(entry.resolutions ?? entry.resolution ?? entry.quality ?? ''))?.[1];
-    const quality = resolution ? `${resolution}p` : '';
-    const format = String(entry.format || fallbackFormat || 'MP4').toUpperCase();
-    // How the file plays: one file, an HLS playlist, or a DASH manifest. Kept off the stream Stremio sees.
-    let path = ''; try {path = new URL(url).pathname;} catch { /* not a URL */ }
-    const kind = format === 'DASH' || /\.mpd$/i.test(path) ? 'DASH' : format === 'HLS' || /\.m3u8?$/i.test(path) ? 'HLS' : 'FILE';
-    const codec = String(entry.codecName ?? entry.codec ?? '').toUpperCase();
-    const size = formatSize(entry.size);
-    // The CDN refuses some players' own User-Agent (curl and ExoPlayer get 428, 25 Dec), so a browser's goes with every file.
-    const request = referer ? {Referer: referer, 'User-Agent': WEB_UA} : {'User-Agent': WEB_UA};
-    const signKey = entry.signHeaderKey || entry.sign_header_key;
-    const signValue = entry.signHeaderValue || entry.sign_header_value;
-    if (entry.signCookie) request[signKey || 'Cookie'] = String(entry.signCookie);
-    else if (signKey && signValue) request[signKey] = String(signValue);
-    const bits = [quality, format, codec, size].filter(Boolean);
-    const title = bits.length ? bits.join(' · ') : (isSeries ? `S${season}E${episode}` : 'Film');
-    // AIOStreams drops the description line when it also parses it as the filename, losing the size text; give it the exact byte count.
-    const rawSize = Number(String(entry.size ?? '').trim()), videoSize = Number.isFinite(rawSize) && rawSize > 0 ? rawSize : undefined;
-    streams.push({name: 'Pithos', title, description: `MovieBox · ${title}`, url, request, kind, ...(videoSize ? {videoSize} : {})});
-  };
-  for (const {data, referer} of sources) for (const [entry, url, format] of entriesOf(data)) add(entry, url, format, referer);
+/* ---------- streams ---------- */
+const height = (file) => Number(/(\d{3,4})/.exec(String(file.resolution ?? ''))?.[1] ?? 0);
+/* Languages by MovieBox's code: [the name an aggregator knows (AIOStreams v2.39.4 utils/language-list.ts LANGUAGES), or '' for one
+   it doesn't, its display name, the ISO 639-2 code apps label subtitles by]. */
+const LANGUAGE = {en: ['English', 'English', 'eng'], ja: ['Japanese', 'Japanese', 'jpn'], zh: ['Chinese', 'Chinese', 'zho'], ru: ['Russian', 'Russian', 'rus'],
+  ar: ['Arabic', 'Arabic', 'ara'], pt: ['Portuguese', 'Portuguese', 'por'], es: ['Spanish', 'Spanish', 'spa'], fr: ['French', 'French', 'fra'],
+  de: ['German', 'German', 'deu'], it: ['Italian', 'Italian', 'ita'], ko: ['Korean', 'Korean', 'kor'], hi: ['Hindi', 'Hindi', 'hin'],
+  bn: ['Bengali', 'Bengali', 'ben'], pa: ['Punjabi', 'Punjabi', 'pan'], ta: ['Tamil', 'Tamil', 'tam'], te: ['Telugu', 'Telugu', 'tel'],
+  kn: ['Kannada', 'Kannada', 'kan'], ml: ['Malayalam', 'Malayalam', 'mal'], th: ['Thai', 'Thai', 'tha'], vi: ['Vietnamese', 'Vietnamese', 'vie'],
+  id: ['Indonesian', 'Indonesian', 'ind'], tr: ['Turkish', 'Turkish', 'tur'], fa: ['Persian', 'Persian', 'fas'], ms: ['Malay', 'Malay', 'msa'],
+  nl: ['Dutch', 'Dutch', 'nld'], pl: ['Polish', 'Polish', 'pol'], uk: ['Ukrainian', 'Ukrainian', 'ukr'], el: ['Greek', 'Greek', 'ell'],
+  he: ['Hebrew', 'Hebrew', 'heb'], sv: ['Swedish', 'Swedish', 'swe'], ur: ['', 'Urdu', 'urd'], yo: ['', 'Yoruba', 'yor'], ha: ['', 'Hausa', 'hau'],
+  ig: ['', 'Igbo', 'ibo'], sw: ['', 'Swahili', 'swa'], zu: ['', 'Zulu', 'zul'], af: ['', 'Afrikaans', 'afr'], fil: ['', 'Filipino', 'fil'],
+  tl: ['', 'Tagalog', 'tgl'], ku: ['', 'Kurdish', 'kur'], in_id: ['Indonesian', 'Indonesian', 'ind'],
+  esla: ['Latino', 'Spanish (Latin America)', 'spa'], ptbr: ['Portuguese', 'Portuguese (Brazil)', 'por']};
+export const languageOf = (code) => LANGUAGE[String(code ?? '').toLowerCase()] ?? null;
+/* One stream per file, best first. Several qualities can name one file (play-info/v2 named a 480p file 2160p, 25 Dec), so each
+   file keeps its lowest label. Everything an aggregator reads from a stream (AIOStreams v2.39.4, parser/streams.ts) is filled
+   from what MovieBox said:
+   - behaviorHints.filename, named like a release ("Elf (2003) English 1080p H264.mp4"): the title, so it matches the title; the
+     audio language when MovieBox names one the aggregator knows, so a dub ranks as a dub and the original as the original;
+     the resolution; the video codec.
+   - behaviorHints.videoSize (getSize) when known, so size limits apply; behaviorHints.duration in seconds (getDuration), so with
+     the size it has a bitrate, and its running time can be checked against the title's.
+   - subtitles: MovieBox's own for this file, each with its language.
+   - behaviorHints.bingeGroup, so an app playing the next episode keeps to Pithos at the same resolution; notWebReady for HEVC,
+     which browsers can't play in MP4.
+   Not known without reading the file, so not said: audio codec and channels, HDR or Dolby Vision, the release's source. */
+export function streamsOf(resources, name = '', audio = null) {
   const seen = new Set(), out = [];
-  for (const stream of streams) {
-    let key;
-    try {const u = new URL(stream.url); key = `${u.host}${u.pathname}`;} catch {key = stream.url;}
-    if (seen.has(key)) continue;
-    seen.add(key); out.push(stream);
+  for (const file of [...resources].sort((a, b) => height(a) - height(b))) {
+    let url;
+    try {url = new URL(file.url);} catch {continue;}
+    if (url.protocol !== 'https:' || isStandIn(file) || seen.has(url.host + url.pathname)) continue;
+    seen.add(url.host + url.pathname);
+    const p = height(file) ? `${height(file)}p` : '', codec = String(file.codec ?? '').toUpperCase(), hevc = /^(H265|HEVC)$/.test(codec);
+    const title = [p, 'MP4', codec, audio?.[1]].filter(Boolean).join(' · ');
+    const size = Number(file.size) > 0 ? Number(file.size) : 0, seconds = Number(file.duration) > 0 ? Number(file.duration) : 0;
+    const subtitles = (file.captions ?? []).filter(caption => /^https:\/\//.test(String(caption.url))).map(caption => ({
+      id: `pithos-${caption.captionId}`, url: caption.url, lang: languageOf(caption.languageCode ?? caption.language)?.[2] ?? String(caption.languageCode ?? caption.language ?? 'und')}));
+    out.unshift({name: 'Pithos', title, description: `MovieBox · ${title}`, url: url.href, ...(subtitles.length ? {subtitles} : {}), behaviorHints: {
+      ...(name ? {filename: `${[name, audio?.[0], p, codec].filter(Boolean).join(' ')}.mp4`} : {}),
+      ...(size ? {videoSize: size} : {}), ...(seconds ? {duration: seconds} : {}),
+      bingeGroup: `pithos|${p || 'file'}${audio?.[0] ? `|${audio[0]}` : ''}`, ...(hevc ? {notWebReady: true} : {})}});
   }
-  const rank = (stream) => Number(/(\d{3,4})p/.exec(stream.title)?.[1] ?? 0);
-  out.sort((a, b) => rank(b) - rank(a));
   return out;
 }
-// Stremio applies proxyHeaders only to a stream marked notWebReady, which sends it through its streaming server.
-const directStream = ({request, videoSize, kind, ...stream}) => ({...stream, behaviorHints: {notWebReady: true, proxyHeaders: {request}, ...(videoSize ? {videoSize} : {})}});
-export function streamsFromPlay(playData, opts = {}) {
-  return candidateStreams([{data: playData, referer: CDN_REFERER}], opts).map(directStream);
-}
-/* What a Proteus takes, asked once an hour per Proteus and only when there is HLS or DASH to send, with one signed folder
-   link (v0.3.0's p) opened at a path every folder link refuses. Each build answers it its own way, before contacting
-   anyone: v0.3.0 "bad path" (folder links, which relay DASH); v0.2.0 "unknown field" and v0.1.x "bad payload" (a name
-   after the link); a build before v0.1.0 404. Any other answer (a refused secret, Proteus down) is not remembered, and
-   that request gets the plainest links. */
-const PLAIN = {names: false, folders: false};
-const relayAnswers = {'bad path': {names: true, folders: true}, 'unknown field': {names: true, folders: false}, 'bad payload': {names: true, folders: false}};
-const relays = new Map();
-async function relayTakes(ctx) {
-  const hit = relays.get(ctx.relay.url);
-  if (hit && Date.now() - hit.at < DOMAIN_MS) return hit.takes;
-  const ms = timeLeft(ctx, PROBE);
-  if (ms < LEAST) return PLAIN;
-  const probe = await signCapability(ctx.relay.secret, {p: 'https://pithos-probe.invalid/folder/'});
-  const res = await fetch(`${ctx.relay.url}/s/${probe}/probe;1`, {signal: AbortSignal.timeout(ms)}).catch(() => null);
-  const said = res?.status === 400 ? (await res.text().catch(() => '')).trim() : '';
-  const takes = res?.status === 404 ? PLAIN : relayAnswers[said];
-  if (!takes) return PLAIN;
-  keep(relays, ctx.relay.url, {at: Date.now(), takes});
-  return takes;
-}
-/* A manifest's folder and its path inside it, for a Proteus folder link: a folder at least one deep, and a path with
-   nothing a folder link refuses (Pithos keeps to no %, ; or backslash at all). Null when the URL has no such shape. */
-export function folderOf(href) {
-  let url;
-  try {url = new URL(href);} catch {return null;}
-  if (url.protocol !== 'https:' || url.username || url.password) return null;
-  const folder = new URL('.', url);
-  const rest = url.pathname.slice(folder.pathname.length);
-  if (folder.pathname === '/' || !rest || /[%;\\]/.test(url.pathname)) return null;
-  return {prefix: folder.href, rest: rest + url.search};
-}
-/* How each video goes through Proteus. A file: a link for that file, as always. An HLS or DASH manifest: a folder link
-   for its folder, with r so Proteus rewrites only the entries that would leave it; the path after the link is the
-   manifest's own, so its name is there for apps that read one. A Proteus before v0.3.0 refuses the folder field, so it
-   gets what v0.2.0 takes: HLS as a link for the playlist with r: 'hls' (every Proteus takes r; earlier ones ignore it),
-   named /stream.m3u8 when the Proteus takes a name, and no DASH, whose templates no one can sign one segment at a time.
-   Every link goes to the Proteus's video tunnel when it names one: a tunnel carries its connections one after another,
-   so a film playing through the main URL held each lookup behind its bytes, 11 to 55 s for a TLS handshake that took 1
-   to 2 s otherwise (29 Dec 2026), and opening another title failed while anyone watched. */
-async function streamsForConfig(ctx, base) {
-  if (ctx.videoMode !== 'relay' || !ctx.relay) return base.map(directStream);
-  const at = ctx.videoUrl || ctx.relay.url;
-  const takes = base.some(stream => stream.kind !== 'FILE') ? await relayTakes(ctx) : PLAIN;
-  const relayable = takes.folders ? base : base.filter(stream => stream.kind !== 'DASH');
-  // A day: past any watch session and a hub's six-hour failover copy, while a link that leaks stops working the next day.
-  const exp = Math.floor(Date.now() / 1000) + 86400;
-  return Promise.all(relayable.map(async ({request, videoSize, kind, ...stream}) => {
-    // The CDN rejects a request without a browser-like User-Agent. Sign one for the relay so the player's UA does not matter.
-    const h = {...request, 'User-Agent': WEB_UA};
-    const r = {HLS: 'hls', DASH: 'dash'}[kind];
-    const folder = r && takes.folders ? folderOf(stream.url) : null;
-    let url;
-    if (folder) {
-      url = `${at}/s/${await signCapability(ctx.relay.secret, {p: folder.prefix, h, exp, r})}/${folder.rest}`;
-    } else {
-      // A file link with r: v0.3.0 gives a DASH template a folder link of its own, so DASH still plays when its folder
-      // can't be named.
-      const cap = await signCapability(ctx.relay.secret, {u: stream.url, m: ['GET', 'HEAD'], h, exp, ...(r ? {r} : {})});
-      const name = takes.names && kind === 'HLS' ? '/stream.m3u8' : takes.names && kind === 'DASH' ? '/stream.mpd' : '';
-      url = `${at}/s/${cap}${name}`;
-    }
-    return {...stream, url, ...(videoSize ? {behaviorHints: {videoSize}} : {})};
-  }));
-}
-
-/* ---------- the addon flow ---------- */
-// One stream that says what went wrong and what to do. Selecting it opens this link's setup page, where Check Proteus lives.
-const TROUBLE = {
-  unreachable: 'Pithos can’t reach your Proteus. Start proteus on its computer, then open this title again.',
-  secret: 'Your Proteus turned Pithos’s secret away. Select this, paste the secret Proteus printed and make a new link.',
-  clock: 'Your Proteus saw Pithos’s request as expired. Set the clock right on its computer.',
-  update: 'Your Proteus can’t send what MovieBox now asks for. Update Proteus on its computer, then open this title again.',
+const SAYS = {
   moviebox: 'MovieBox isn’t answering right now. Try this title again in a few minutes.',
   slow: 'MovieBox took too long to answer. Open this title again to retry.',
   standin: 'MovieBox is sending a short stand-in clip instead of this title. Try it again later.',
 };
-/* The health probe's time: what is left of the 15 s answer, less half a second to send it, at least PROBE and at most
-   PROBE_MOST. Proteus's healthz through its tunnel took 1.4 to 4.1 s on 29 Dec 2026, so 2 s alone could call it down. */
-const probeTime = (ctx) => Math.max(PROBE, Math.min(PROBE_MOST, (ctx.answerBy ?? Infinity) - 500 - Date.now()));
-/* Why a lookup failed: what Proteus said on the way; else, when Proteus answered nothing this request, whether it is up
-   at all; else MovieBox. A Proteus that answered any call is up, so what failed is MovieBox. */
-async function troubleOf(ctx) {
-  if (ctx.trouble) return ctx.trouble;
-  if (ctx.relay && !ctx.heard) {
-    const up = await fetch(`${ctx.relay.url}/healthz`, {signal: AbortSignal.timeout(probeTime(ctx))})
-      .then(async res => res.ok && (await res.text()).trim() === 'ok').catch(() => false);
-    if (!up) return 'unreachable';
-  }
-  return ctx.late ? 'slow' : 'moviebox';
+/* MovieBox names a dub in brackets after the title: "[English]", "[Hindi dub]". "[English sub]" is the original audio with
+   subtitles, so it is no dub. Only a language MovieBox dubs into counts. */
+const DUBS = new Set('English French Hindi Arabic Indonesian Bengali Urdu Punjabi Tamil Telugu Malayalam Kannada Tagalog Russian Kurdish Spanish Portuguese German Italian Japanese Korean Chinese Turkish Thai Swahili Yoruba Hausa Igbo Zulu'.split(' '));
+export function dubOf(title) {
+  const [, language, kind] = /\[([A-Za-z]+)(?: (dub|sub))?\]\s*$/i.exec(String(title ?? '')) ?? [];
+  return language && kind?.toLowerCase() !== 'sub' && DUBS.has(language[0].toUpperCase() + language.slice(1).toLowerCase()) ? language[0].toUpperCase() + language.slice(1).toLowerCase() : '';
 }
-async function troubleStreams(ctx, why = '') {
-  const said = TROUBLE[why || await troubleOf(ctx)];
-  return [{name: 'Pithos', title: said, description: said, externalUrl: ctx.setupUrl}];
+const cache = new Map();
+const matchKey = (type, imdbId) => `https://pithos.match/v1/${type}/${imdbId}`;
+async function matchGet(type, imdbId) {
+  const hit = await globalThis.caches?.default?.match(matchKey(type, imdbId)).catch(() => null);
+  return hit ? hit.json().catch(() => null) : null;
 }
-export async function streamsFor(ctx, type, rawId, timings = []) {
-  const isSeries = type === 'series';
-  const id = decodeURIComponent(rawId);
-  if (!/^tt\d+(?::\d+:\d+)?$/i.test(id)) return [];
-  const cacheKey = `${ctx.cacheKey}|${type}:${id}`;
-  const cached = streamCache.get(cacheKey);
-  if (cached && Date.now() - cached.at < CACHE_MS) {timings.push('cache;dur=0;desc=hit'); return cached.streams;}
-  timings.push('cache;dur=0;desc=miss');
-  const timed = async (name, work) => {const started = performance.now(); try {return await work();} finally {timings.push(`${name};dur=${Math.round(performance.now() - started)}`);}};
-  // Remember only what MovieBox answered. A failed call (relay down, timeout) answers with an uncached error stream instead.
-  const remember = (streams) => keep(streamCache, cacheKey, {at: Date.now(), streams}).streams;
-
-  let season = 0, episode = 0;
-  if (isSeries) {
-    const parts = id.split(':');
-    season = Math.max(0, Number(parts[1]) || 1);
-    episode = Math.max(0, Number(parts[2]) || 1);
+const matchPut = (type, imdbId, value, seconds) => globalThis.caches?.default?.put(matchKey(type, imdbId),
+  new Response(JSON.stringify(value), {headers: {'content-type': 'application/json', 'cache-control': `max-age=${seconds}`}})).catch(() => {});
+/* The streams for one Stremio id. Only MovieBox's real answers are kept, for 5 minutes; a failure is asked again. */
+// A language MovieBox names that has no code here ("Swahili dub"): shown by its name, unknown to an aggregator.
+const namedAudio = (name) => {const said = String(name ?? '').replace(/\s*(dub|sub)$/i, '').trim(); return said && !/^original/i.test(said) ? ['', said, ''] : null;};
+// Work that may finish after the answer: kept past it by the Worker's waitUntil when there is one.
+const later = (ctx, promise) => ctx.waitUntil ? ctx.waitUntil(promise) : promise;
+/* Finding a title: Cinemeta's name, year and running time, then MovieBox's title and its versions. The search first. It
+   settles the title only with exactly this name from the same year or the next: the search often has another title of the
+   same name and leaves out the right one ("Obsession" 2022 for 2026's, "The Wedding Party" 2025 for 2016's, 30 Dec).
+   Otherwise the browse list, filtered by year, is asked, and a title of exactly this name there wins. Null: Cinemeta had
+   no answer, so nothing is kept. */
+async function findMatch(ctx, type, imdbId, isMovie) {
+  const meta = await cinemeta(ctx, type, imdbId);
+  if (!meta) return null;
+  const exact = (item) => Boolean(item) && stripTitle(item.title) === stripTitle(meta.name);
+  const yearOff = (item) => {const year = /(19|20)\d{2}/.exec(String(item?.releaseDate ?? ''))?.[0]; return meta.year && year ? Math.abs(Number(year) - Number(meta.year)) : 0;};
+  let picked = pickCandidate(await search(ctx, stripTitle(meta.name).slice(0, 80) || meta.name, isMovie), meta.name, meta.year, isMovie);
+  if (!exact(picked) || yearOff(picked) > 1) {
+    const listed = pickCandidate(await browse(ctx, meta, isMovie), meta.name, meta.year, isMovie);
+    if (listed && (!picked || (exact(listed) && (!exact(picked) || yearOff(listed) < yearOff(picked))))) picked = listed;
   }
-  const [meta, token] = await Promise.all([
-    timed('cinemeta', () => cinemeta(ctx, type, id).catch(() => null)),
-    timed('token', () => mobileToken(ctx).catch(() => null)),
-  ]);
-  if (!token) return troubleStreams(ctx);
-  if (!meta) return [];
-  // The player domain is the same for every title and only needs the token: fetch it beside the search instead of after it.
-  // So is the TV app's visitor login.
-  const domainTask = timed('domain', () => playerDomain(ctx, token).catch(() => SITE_ORIGIN));
-  const tvLogin = timed('tvtoken', () => tvToken(ctx).catch(() => null));
-  const query = stripTitle(meta.name).slice(0, 80) || meta.name;
-  let candidates = await timed('search', () => searchMovieBox(ctx, query).catch(() => null));
-  if (!candidates) return troubleStreams(ctx);
-  let picked = pickCandidate(candidates, meta.name, meta.year, !isSeries);
-  if (!picked) {
-    const short = query.replace(/\b(?:2|3|4|5)\b/g, '').trim();
-    if (short && short !== query) {
-      candidates = await timed('search2', () => searchMovieBox(ctx, short).catch(() => null));
-      if (!candidates) return troubleStreams(ctx);
-      picked = pickCandidate(candidates, meta.name, meta.year, !isSeries);
-    }
-  }
-  if (!picked) return remember([]);
-  // Play takes the search's subjectId and the page slug it derives, so no /detail call stands between search and play.
-  const subjectId = String(picked.subjectId ?? ''), detailPath = detailPathOf(picked);
-  if (!subjectId || !detailPath) return remember([]);
-  const domain = await domainTask;
-  const referer = `${domain}/spa/videoPlayPage/movies/${detailPath}?id=${subjectId}&type=/movie/detail&detailSe=${isSeries ? season : 0}&detailEp=${isSeries ? episode : 0}&lang=en`;
-  const qs = `subjectId=${encodeURIComponent(subjectId)}&se=${season}&ep=${episode}&detailPath=${encodeURIComponent(detailPath)}&host=${SITE_HOST}`;
-  // The website and the TV app side by side: the website gave up to 2160p until it turned to stand-ins on 25 Dec, the TV
-  // app gives up to 2160p too (tvPlay). Whichever has the real film plays; null is a call that failed.
-  const tvAuth = await tvLogin;
-  const [play, tv] = await Promise.all([
-    timed('play', () => webGet(ctx, `/subject/play?${qs}`, {token, referer}).catch(() => null)),
-    timed('tv', () => tvPlay(ctx, subjectId, season, episode, tvAuth).catch(() => null)),
-  ]);
-  const web = play?.status === 200 && play.json ? play.json.data ?? {} : null;
-  const sources = [web && {data: web, referer: CDN_REFERER}, tv && {data: tv, referer: null}].filter(Boolean);
-  const found = candidateStreams(sources, {isSeries, season, episode});
-  if (!found.length) {
-    // Never remembered: a stand-in or a failed call says nothing lasting about the title, so the next open asks again.
-    if (sources.some(source => standIns(source.data))) return troubleStreams(ctx, 'standin');
-    if (sources.length < 2) return troubleStreams(ctx);
-    return remember([]);
-  }
-  const streams = await timed('sign', () => streamsForConfig(ctx, found));
-  return remember(streams);
+  if (!picked) {later(ctx, matchPut(type, imdbId, {none: true}, NONE_S)); return {none: true};}
+  const versions = await versionsOf(ctx, picked.subjectId);
+  return {meta, picked: {subjectId: picked.subjectId, title: picked.title, releaseDate: picked.releaseDate}, versions, yearOff: yearOff(picked)};
 }
 
-const cors = {'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET, OPTIONS'};
-const json = (status, body, more = {}) => new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json; charset=utf-8', ...cors, ...more}});
-const manifestFor = (setupOnly) => setupOnly ? {...MANIFEST, behaviorHints: {configurable: true, configurationRequired: true}} : MANIFEST;
-const escapeHtml = (value) => String(value).replace(/[&<>"']/g, ch => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[ch]));
-const pageHtml = (title, body) => `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title><link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<style>
-:root {color-scheme: light dark; --bg: #0d0e12; --card: #171922; --line: #2a2e3d; --text: #eef0f6; --muted: #9aa1b5; --accent: #7c9cff; --ok: #6fd39b; --bad: #ff8a8a; --btn: #24283a; --field: #10121a;}
-@media (prefers-color-scheme: light) {:root {--bg: #f5f6fa; --card: #fff; --line: #dde1ea; --text: #181b24; --muted: #5f677c; --accent: #365fd6; --ok: #197a4c; --bad: #b32626; --btn: #eef1f7; --field: #fff;}}
-* {box-sizing: border-box} body {margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, -apple-system, Segoe UI, sans-serif}
-main {max-width: 760px; margin: 0 auto; padding: 32px 20px 48px} h1 {font-size: 34px; margin: 0 0 6px} h2 {font-size: 21px; margin: 0 0 8px} p {margin: 8px 0} .muted {color: var(--muted); font-size: 14px}
-.card {background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; margin: 16px 0}
-label {display: block; font-weight: 600; font-size: 14px; margin: 12px 0 5px} input[type=text], input[type=password], input[type=url] {width: 100%; padding: 11px 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--field); color: var(--text); font: inherit}
-fieldset {border: 0; padding: 0; margin: 16px 0 0} legend {font-weight: 600; font-size: 14px; margin-bottom: 8px} .choice {display: flex; gap: 9px; align-items: flex-start; font-weight: 400; margin: 8px 0; padding: 0} .choice input {margin-top: 4px} .choice span {font-size: 14px} .choice small {display: block; color: var(--muted)}
-.actions {display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 18px} button, .button {display: inline-flex; align-items: center; justify-content: center; padding: 10px 15px; border-radius: 9px; border: 1px solid var(--line); background: var(--btn); color: var(--text); font: inherit; font-size: 14px; font-weight: 600; text-decoration: none; cursor: pointer}
-button.primary, .button.primary {background: var(--accent); border-color: var(--accent); color: #fff} button:disabled {opacity: .55; cursor: default} code, .code {display: block; overflow-wrap: anywhere; padding: 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--field); font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace}
-p code {display: inline; padding: 1px 5px; border-radius: 5px} footer {display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--line)} footer a {color: var(--muted); font-size: 14px; font-weight: 600; text-decoration: none} footer a:hover {color: var(--text)}
-.status {min-height: 22px; margin-top: 10px; font-size: 14px; color: var(--muted)} .status.ok {color: var(--ok)} .status.bad {color: var(--bad)} .warn {color: var(--bad); font-size: 14px} a {color: var(--accent)}
-</style></head><body><main>${body}
-<footer><a href="/">About Pithos</a><a href="https://github.com/miraclx/pithos">Pithos on GitHub</a><a href="https://github.com/miraclx/proteus">Proteus on GitHub</a></footer></main></body></html>`;
-
-function renderConfigure(env, {values = {}, message = '', status = 200, keepToken = ''} = {}) {
-  const relayUrl = typeof values.relayUrl === 'string' ? values.relayUrl : '';
-  // Outside Cloudflare, Pithos reaches MovieBox itself, so a new link starts on Straight from MovieBox there.
-  const mode = values.videoMode === 'direct' || (values.videoMode === undefined && !hostNeedsRelay()) ? 'direct' : 'relay';
-  const result = message ? `<p class="warn" role="alert">${escapeHtml(message)}</p>` : '';
-  const noKey = !env?.CONFIG_KEY ? '<p class="warn">This Pithos has no <code>CONFIG_KEY</code> yet, so it cannot make install links. Its owner sets one with <code>npx wrangler secret put CONFIG_KEY</code>.</p>' : '';
-  const lead = hostNeedsRelay()
-    ? 'This Pithos runs on Cloudflare, and MovieBox turns Cloudflare away, so it asks MovieBox through Proteus on a computer of yours.'
-    : 'This Pithos runs outside Cloudflare and asks MovieBox itself. Add a Proteus only to play video through it.';
-  const optional = hostNeedsRelay() ? '' : '<p class="muted">To play straight from MovieBox, leave both blank.</p>';
-  const keepField = keepToken ? `<input type="hidden" name="keep" value="${escapeHtml(keepToken)}">` : '';
-  const html = pageHtml('Pithos', `
-<h1>Pithos</h1>
-<p>Watch MovieBox films and series in Stremio.</p>
-<p class="muted">${lead}</p>
-${result}${noKey}
-<form class="card" method="post" action="/configure" id="configure-form">
-  <h2>Your Proteus</h2>
-  <p class="muted">Run <code>proteus</code> on any computer MovieBox answers. It prints a URL and a secret: paste both here. <a href="https://github.com/miraclx/proteus">Get Proteus</a></p>
-  ${optional}${keepField}
-  <label for="relay-url">Proteus URL</label>
-  <input id="relay-url" name="relayUrl" type="url" inputmode="url" autocomplete="off" placeholder="https://proteus.abc123.opentunnel.xyz" value="${escapeHtml(relayUrl)}">
-  <label for="relay-secret">Proteus secret</label>
-  <input id="relay-secret" name="relaySecret" type="password" autocomplete="off" placeholder="${keepToken ? 'Leave blank to keep the secret from your current link' : 'The secret Proteus printed'}">
-  <p class="muted">Proteus also saves it in <code>~/.config/proteus/secret</code> on that computer.</p>
-  <button type="button" id="test-relay">Check Proteus</button>
-  <div id="relay-status" class="status" role="status" aria-live="polite"></div>
-  <fieldset>
-    <legend>How video plays</legend>
-    <label class="choice"><input type="radio" name="videoMode" value="relay"${mode === 'relay' ? ' checked' : ''}><span>Through your Proteus<small>Plays in every app. Video streams through your Proteus computer, so away from home its upload speed sets the quality.</small></span></label>
-    <label class="choice"><input type="radio" name="videoMode" value="direct"${mode === 'direct' ? ' checked' : ''}><span>Straight from MovieBox<small>Video comes to your app from MovieBox itself. Plays in apps that send the Referer header MovieBox asks for, such as Odin.</small></span></label>
-  </fieldset>
-  <div class="actions"><button class="primary" type="submit">Make my install link</button></div>
-</form>
-<script>
-(() => {
-  const button = document.getElementById('test-relay'), status = document.getElementById('relay-status'), form = document.getElementById('configure-form');
-  button.addEventListener('click', async () => {
-    status.textContent = 'Checking Proteus…'; status.className = 'status';
-    try {
-      const res = await fetch('/configure/test', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({relayUrl: form.relayUrl.value, relaySecret: form.relaySecret.value, keep: form.keep ? form.keep.value : ''})});
-      const got = await res.json().catch(() => ({ok: false, error: 'Pithos could not run the check. Try again.'}));
-      status.textContent = got.ok ? got.message : got.error;
-      status.className = 'status ' + (got.ok ? 'ok' : 'bad');
-    } catch {status.textContent = 'Pithos could not run the check. Try again.'; status.className = 'status bad';}
-  });
-})();
-</script>`);
-  return new Response(html, {status, headers: {'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store'}});
-}
-function renderInstalled(manifestUrl, viaProteus) {
-  const url = new URL(manifestUrl), stremio = `stremio://${url.host}${url.pathname}${url.search}`;
-  return new Response(pageHtml('Your Pithos link', `
-<h1>Your install link is ready</h1>
-<p>Install it in Stremio, or paste it into any app that takes addon links, such as AIOStreams or AIOHub.${viaProteus ? ' Keep it to yourself: it carries your Proteus details, encrypted.' : ''}</p>
-<div class="card"><code id="install-url">${escapeHtml(manifestUrl)}</code>
-<div class="actions"><a class="button primary" href="${escapeHtml(stremio)}">Install in Stremio</a><button id="copy-link" type="button">Copy link</button><span id="copy-status" class="muted" role="status"></span></div></div>
-<p class="muted">To change your Proteus or how video plays, open <b>Configure</b> on Pithos in Stremio, or <a href="/configure">make a new link</a>.</p>
-<script>
-(() => {
-  const button = document.getElementById('copy-link'), status = document.getElementById('copy-status');
-  button.addEventListener('click', async () => {
-    try {await navigator.clipboard.writeText(document.getElementById('install-url').textContent); button.textContent = 'Copied'; status.textContent = '';}
-    catch {status.textContent = 'Select the link above and copy it.';}
-  });
-})();
-</script>`), {status: 200, headers: {'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store'}});
-}
-/* The secret from the link being reconfigured, only when the Proteus URL stays the same. */
-async function keptSecret(env, keepToken, relayUrl) {
-  const old = typeof keepToken === 'string' && keepToken ? await openConfig(env, keepToken) : null;
-  return old?.relayUrl && old.relayUrl === relayUrl ? old.relaySecret : '';
-}
-/* Check Proteus answers, then that it takes the secret and reaches MovieBox from its machine. */
-async function configureTest(request, env) {
-  const text = await request.text();
-  if (text.length > 12000) return json(413, {ok: false, error: 'That request is too large.'});
-  let body; try {body = JSON.parse(text);} catch {return json(400, {ok: false, error: 'Send a JSON request.'});}
-  const relayUrl = cleanRelayUrl(typeof body?.relayUrl === 'string' ? body.relayUrl.trim() : '');
-  if (!relayUrl) return json(400, {ok: false, error: 'Enter the https URL Proteus printed.'});
-  const secret = (typeof body.relaySecret === 'string' && body.relaySecret) || await keptSecret(env, body.keep, relayUrl);
+export async function streamsFor(ctx, type, id) {
+  const [imdbId, s, e] = id.split(':'), isMovie = type === 'movie', key = `${type}:${id}`;
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < CACHE_MS) {ctx.said.push('cache'); if (!hit.streams.length) ctx.miss = true; return hit.streams;}
+  const remember = (streams) => {
+    if (cache.size >= CACHE_MOST) cache.delete(cache.keys().next().value);
+    cache.set(key, {at: Date.now(), streams});
+    return streams;
+  };
+  const trouble = (why) => [{name: 'Pithos', title: SAYS[why], description: SAYS[why], externalUrl: ctx.home}];
   try {
-    const res = await fetch(`${relayUrl}/healthz`, {signal: AbortSignal.timeout(5000)});
-    const said = (await res.text().catch(() => '')).trim();
-    if (!res.ok || said !== 'ok') return json(502, {ok: false, error: 'That URL answered, but not as Proteus. Check it against the URL Proteus printed.'});
-  } catch {return json(502, {ok: false, error: 'Proteus did not answer at that URL. Check that it is running.'});}
-  if (!secret) return json(200, {ok: true, message: 'Proteus answered. Add its secret to check that too.'});
-  try {
-    const res = await relayFetch({relay: {url: relayUrl, secret}}, `${H5_BASE}/media-player/get-domain`, {headers: webHeaders(null), timeout: 8000});
-    const said = (await res.text().catch(() => '')).trim().slice(0, 40);
-    if (res.status === 403 && said === 'bad signature') return json(400, {ok: false, error: 'Proteus turned this secret away. Copy it again from ~/.config/proteus/secret on that computer.'});
-    if (res.status === 403 && said === 'expired') return json(400, {ok: false, error: 'Proteus saw the check as expired. Set the clock right on that computer.'});
-    if (res.status === 400 && said === 'bad header') return json(400, {ok: false, error: 'This Proteus can’t send what MovieBox now asks for. Update Proteus on that computer.'});
-    if ((res.status === 502 && said === 'target unreachable') || (res.status === 504 && said === 'target timed out')) return json(502, {ok: false, error: 'Proteus took the secret, but could not reach MovieBox from that computer.'});
-    if (!res.ok) return json(502, {ok: false, error: `Proteus took the secret, and MovieBox answered ${res.status}.`});
-    return json(200, {ok: true, message: 'Proteus is ready: it took the secret and reached MovieBox.'});
-  } catch {return json(502, {ok: false, error: 'Proteus stopped answering during the check. Try again.'});}
-}
-async function configureInstall(request, env, origin) {
-  if (!env?.CONFIG_KEY) return renderConfigure(env, {status: 500, message: 'This Pithos cannot make install links until its owner sets CONFIG_KEY.'});
-  const text = await request.text();
-  if (text.length > 20000) return renderConfigure(env, {status: 413, message: 'That form is too large.'});
-  const form = new URLSearchParams(text);
-  const relayUrl = (form.get('relayUrl') ?? '').trim(), videoMode = form.get('videoMode') === 'direct' ? 'direct' : 'relay', keepToken = form.get('keep') ?? '';
-  const cleanUrl = relayUrl ? cleanRelayUrl(relayUrl) : '';
-  const relaySecret = form.get('relaySecret') || (cleanUrl ? await keptSecret(env, keepToken, cleanUrl) : '');
-  const clean = cleanConfig({relayUrl, relaySecret, videoMode}, {requireRelay: hostNeedsRelay()});
-  if (!clean) {
-    const message = relayUrl && !cleanUrl ? 'Enter the https URL Proteus printed.'
-      : !relayUrl && !relaySecret ? (hostNeedsRelay() ? 'Add your Proteus URL and secret. This Pithos asks MovieBox through them.' : 'To play through Proteus, add its URL and secret. To play straight from MovieBox, pick that instead.')
-      : !relayUrl || !relaySecret ? 'Add both the Proteus URL and its secret.'
-      : 'Check the Proteus secret: paste it exactly as Proteus printed it.';
-    return renderConfigure(env, {status: 400, message, values: {relayUrl, videoMode}, keepToken: /^[A-Za-z0-9_-]+$/.test(keepToken) ? keepToken : ''});
-  }
-  let token;
-  try {token = await sealConfig(env, clean);} catch {return renderConfigure(env, {status: 500, message: 'Pithos could not make the link. Try again.', values: {relayUrl, videoMode}});}
-  return renderInstalled(`${origin}/c/${token}/manifest.json`, !!clean.relayUrl);
-}
-async function handleRequest(request, env = {}) {
-  const method = request.method.toUpperCase();
-  if (method === 'OPTIONS') return new Response(null, {status: 204, headers: cors});
-  const url = new URL(request.url), path = url.pathname.replace(/\/+$/, '');
-
-  if (path === '/configure/test') {
-    if (method !== 'POST') return json(405, {error: 'Method not allowed'});
-    return configureTest(request, env);
-  }
-  if (path === '/configure') {
-    if (method === 'POST') return configureInstall(request, env, url.origin);
-    if (method !== 'GET' && method !== 'HEAD') return json(405, {error: 'Method not allowed'});
-    return renderConfigure(env);
-  }
-  if (method !== 'GET' && method !== 'HEAD') return json(405, {error: 'Method not allowed'});
-
-  // The landing page is public/index.html, served before the Worker runs (wrangler.jsonc, assets; server.js). Without it, setup.
-  if (path === '' || path === '/') return new Response(null, {status: 302, headers: {location: '/configure'}});
-  if (path === '/healthz') return new Response('ok', {status: 200, headers: {'content-type': 'text/plain', ...cors}});
-  // The shared manifest only asks for setup: Stremio sees configurationRequired and opens /configure. It serves no streams.
-  if (path === '/manifest.json') return json(200, manifestFor(true));
-
-  const configured = /^\/c\/([A-Za-z0-9_-]+)(\/.*)?$/.exec(path);
-  if (configured) {
-    const token = configured[1], sub = configured[2] || '';
-    const config = await openConfig(env, token);
-    if (!config) return json(404, {error: 'This install link does not open on this Pithos. Make a new one at /configure.'});
-    if (sub === '/manifest.json') return json(200, manifestFor(false), {'cache-control': 'no-store'});
-    // Stremio's Configure button opens the manifest's sibling /configure.
-    if (sub === '/configure') return renderConfigure(env, {values: {relayUrl: config.relayUrl ?? '', videoMode: config.videoMode}, keepToken: token});
-    const match = /^\/stream\/(movie|series)\/(.+)\.json$/.exec(sub);
-    if (!match) return json(404, {error: 'Not found'});
-    const timings = [], started = performance.now();
-    try {
-      const streams = await streamsFor(configContext(config, `c:${token}`, `${url.origin}/c/${token}/configure`), match[1], match[2], timings);
-      const total = Math.round(performance.now() - started);
-      return json(200, {streams}, {'cache-control': 'no-store', 'server-timing': [...timings, `total;dur=${total}`].join(', ')});
-    } catch (error) {
-      // URLs can carry a signed capability or a MovieBox token; log the error without them.
-      console.error('pithos stream failed', String(error instanceof Error ? error.message : error).replace(/https?:\/\/\S+/g, '<url>'));
-      return json(200, {streams: []}, {'cache-control': 'no-store'});
+    const se = isMovie ? 0 : Number(s) || 1, ep = isMovie ? 0 : Number(e) || 1;
+    let match = await matchGet(type, imdbId);
+    if (match) ctx.said.push(match.none ? 'match kept: none' : 'match kept');
+    else {
+      match = await findMatch(ctx, type, imdbId, isMovie);
+      if (!match) return [];
     }
+    if (match.none) {ctx.miss = true; return remember([]);}
+    const {meta, picked, versions} = match;
+    ctx.said.push(`picked ${String(picked.title).slice(0, 40)} ${String(picked.releaseDate ?? '').slice(0, 4)}`);
+    // Every audio version MovieBox has of it, the original first, each its own stream labelled with its language. A version
+    // with subtitles (type 1) is the original's audio and is not served twice. With no versions listed, the title found alone,
+    // its language from a dub named in its brackets.
+    const audios = versions.filter(item => item.type !== 1);
+    const lead = audios.find(item => item.original);
+    const served = [lead, ...audios.filter(item => item !== lead)].filter(Boolean).slice(0, MOST_VERSIONS)
+      .map(item => ({subjectId: item.subjectId, audio: languageOf(item.lanCode) ?? namedAudio(item.lanName)}));
+    if (!versions.some(item => String(item.subjectId) === String(picked.subjectId)) && served.length < MOST_VERSIONS)
+      served.push({subjectId: picked.subjectId, audio: dubOf(picked.title) ? Object.values(LANGUAGE).find(item => item[1] === dubOf(picked.title)) ?? null : null});
+    const files = await Promise.all(served.map(one => filesOf(ctx, one.subjectId, se, ep).catch(() => [])));
+    const named = isMovie ? `${meta.name}${meta.year ? ` (${meta.year})` : ''}` : `${meta.name} S${String(se).padStart(2, '0')}E${String(ep).padStart(2, '0')}`;
+    // A film of this name from another year is MovieBox's dating (it often dates a title by when it was added) or another film.
+    // Its length tells them apart: it is kept only when a file runs within a fifth of the film's running time (Cinemeta's),
+    // so "Cry Freedom" (1987, 157 min) is not served for the 1981 film, nor a 4-hour upload for "The Wedding Party" (2016).
+    if (!match.checked && isMovie && match.yearOff > 1 && meta.minutes) {
+      const fits = files.flat().some(file => Math.abs(Number(file.duration) / 60 - meta.minutes) <= meta.minutes / 5);
+      ctx.said.push(`year ${match.yearOff} off, length ${fits ? 'fits' : 'does not fit'}`);
+      if (!fits) {ctx.miss = true; later(ctx, matchPut(type, imdbId, {none: true}, NONE_S)); return remember([]);}
+    }
+    if (!match.kept) later(ctx, matchPut(type, imdbId, {...match, checked: true, kept: true}, MATCH_S));
+    const streams = served.flatMap((one, n) => streamsOf(files[n], named, one.audio));
+    if (!streams.length && files.flat().some(isStandIn)) return trouble('standin');
+    return remember(streams);
+  } catch (error) {
+    ctx.said.push(String(error?.message ?? error).replace(/https?:\/\/\S+/g, '<url>').slice(0, 80));
+    return trouble(Date.now() >= ctx.deadline - 300 ? 'slow' : 'moviebox');
   }
-
-  return json(404, {error: 'Not found'});
 }
-export default {fetch: handleRequest};
+
+const json = (body, status = 200) => new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*', 'cache-control': 'no-store'}});
+export default {
+  async fetch(request, env, execution) {
+    const url = new URL(request.url);
+    if (request.method !== 'GET' && request.method !== 'HEAD') return json({error: 'Method not allowed'}, 405);
+    const path = url.pathname;
+    if (path === '/healthz') return new Response('ok');
+    if (path === '/' || path === '/manifest.json') return json(MANIFEST);
+    const match = /^\/stream\/(movie|series)\/(tt\d+(?::\d+:\d+)?)\.json$/.exec(decodeURIComponent(path));
+    if (!match) return json({error: 'Not found'}, 404);
+    const started = Date.now();
+    const ctx = {deadline: started + BUDGET, said: [], home: url.origin, waitUntil: execution?.waitUntil?.bind(execution)};
+    const streams = await streamsFor(ctx, match[1], match[2]);
+    // One line a lookup for Workers logs: where it ran, what each call answered, how many files. Never a link.
+    // A title MovieBox's TV app doesn't have (or has only as another film), one line an ask, to count what is missed.
+    if (ctx.miss) console.log(JSON.stringify({pithos: 'miss', imdb: match[2].split(':')[0], type: match[1]}));
+    console.log(JSON.stringify({pithos: 'lookup', colo: request.cf?.colo, id: match[2], said: ctx.said, files: streams.filter(s => s.url).length, ms: Date.now() - started}));
+    return json({streams});
+  },
+};
