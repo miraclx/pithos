@@ -1,7 +1,7 @@
 {
   "name": "pithos",
   "private": true,
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Watch MovieBox films and series in Stremio, AIOStreams or AIOHub.",
   "type": "module",
   "license": "MIT OR Apache-2.0",

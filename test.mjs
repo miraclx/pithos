@@ -1,7 +1,7 @@
 // Offline tests: no network. npm test
 import assert from 'node:assert/strict';
 import {createHash, createHmac} from 'node:crypto';
-import worker, {browseAsks, dubOf, languageOf, hmacMd5B64, yearList, isStandIn, md5Hex, pickCandidate, streamsFor, streamsOf, tvSignature} from './src/index.js';
+import worker, {browseAsks, dubOf, languageOf, hmacMd5B64, yearList, isStandIn, md5Hex, openProteus, pickCandidate, sealProteus, streamsFor, streamsOf, tvSignature} from './src/index.js';
 
 assert.equal(md5Hex('abc'), createHash('md5').update('abc').digest('hex'));
 assert.equal(md5Hex(''), 'd41d8cd98f00b204e9800998ecf8427e');
@@ -73,13 +73,17 @@ const kept = new Map();
 globalThis.caches = {default: {match: async (key) => kept.has(key) ? new Response(kept.get(key)) : undefined, put: async (key, res) => {kept.set(key, await res.text());}, delete: async (key) => kept.delete(key)}};
 // A stub Proteus: it checks each link as Proteus does (signature, method, expiry, body hash), then answers as MovieBox's
 // phone app would. proteus: found, none, slow (answers after the answer can wait), down (nothing listening).
-const PROTEUS = {PROTEUS_URL: 'https://proteus.test/', PROTEUS_SECRET: 'test-secret'};
+// The Worker's CONFIG_KEY, and a person's link carrying their Proteus, sealed with it.
+const ENV = {CONFIG_KEY: 'test-config-key'};
+const SECRET = 'test-secret';
+const PROTEUS = await sealProteus(ENV, {url: 'https://proteus.test/', secret: SECRET});
+const WRONG = await sealProteus(ENV, {url: 'https://proteus.test', secret: 'wrong'});
 let proteus = 'found';
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 async function stubProteus(u, init, json) {
   if (proteus === 'down') throw new TypeError('fetch failed');
   const [body, sig] = u.pathname.replace(/^\/s\//, '').split('.');
-  if (createHmac('sha256', PROTEUS.PROTEUS_SECRET).update(body).digest('base64url') !== sig) return new Response('bad signature', {status: 403});
+  if (createHmac('sha256', SECRET).update(body).digest('base64url') !== sig) return new Response('bad signature', {status: 403});
   const claim = JSON.parse(Buffer.from(body, 'base64url').toString());
   if (claim.m !== (init.method ?? 'GET')) return new Response('bad method', {status: 405});
   if (!(claim.exp > Date.now() / 1000 && claim.exp <= Date.now() / 1000 + 300)) return new Response('expired', {status: 403});
@@ -119,12 +123,13 @@ globalThis.fetch = async (url, init = {}) => {
   }
   throw new Error('unexpected fetch ' + href);
 };
-const get = async (path, env, waits = []) => (await worker.fetch(new Request(`https://pithos.test${path}`), env, {waitUntil: (p) => waits.push(p)})).json();
+// path through a person's link when there is one: /c/<token>/...
+const get = async (path, link, waits = []) => (await worker.fetch(new Request(`https://pithos.test${link ? `/c/${link}` : ''}${path}`), ENV, {waitUntil: (p) => waits.push(p)})).json();
 const logged = async (fn) => {const said = [], log = console.log; console.log = (line) => said.push(JSON.parse(line)); try {await fn();} finally {console.log = log;} return said.filter(line => line.pithos !== 'lookup');};
 try {
   const manifest = await get('/manifest.json');
   assert.deepEqual([manifest.resources, manifest.types, manifest.idPrefixes], [['stream'], ['movie', 'series'], ['tt']]);
-  assert.equal(manifest.behaviorHints, undefined, 'nothing to configure');
+  assert.deepEqual(manifest.behaviorHints, {configurable: true, configurationRequired: false}, 'Configure opens the page; nothing is required');
   let got = await get('/stream/movie/tt1000001.json');
   assert.equal(got.streams.length, 1);
   assert.equal(got.streams[0].url, 'https://cdn.test/77-0x0.mp4?sign=a&t=1');
@@ -185,8 +190,39 @@ try {
   assert.ok(got.streams.every(s => !s.behaviorHints.proxyHeaders && !s.behaviorHints.headers));
   assert.equal((await worker.fetch(new Request('https://pithos.test/stream/movie/x.json'))).status, 404);
   assert.equal(await (await worker.fetch(new Request('https://pithos.test/healthz'))).text(), 'ok');
-  // A 1.x install link (/c/<token>/...) is not answered: a setup moves to the plain link.
-  assert.equal((await worker.fetch(new Request('https://pithos.test/c/old-token_1/manifest.json'))).status, 404);
+  // A link's manifest is the plain one, so an app or hub that has Pithos keeps it when the link changes.
+  assert.deepEqual(await get('/manifest.json', PROTEUS), manifest);
+  assert.deepEqual(await get('/manifest.json', 'old-token_1'), manifest);
+
+  // ---------- A person's link: their Proteus, sealed ----------
+  assert.match(PROTEUS, /^[A-Za-z0-9_-]+$/);
+  assert.ok(!Buffer.from(PROTEUS, 'base64url').toString('latin1').includes('proteus.test'), 'the link does not show the Proteus');
+  assert.deepEqual(await openProteus(ENV, PROTEUS), {url: 'https://proteus.test', secret: SECRET});
+  assert.notEqual(await sealProteus(ENV, {url: 'https://proteus.test', secret: SECRET}), PROTEUS, 'a fresh nonce each time');
+  const flipped = PROTEUS.slice(0, 30) + (PROTEUS[30] === 'A' ? 'B' : 'A') + PROTEUS.slice(31);
+  assert.equal(await openProteus(ENV, flipped), null, 'a changed token does not open');
+  assert.equal(await openProteus({CONFIG_KEY: 'another key'}, PROTEUS), null, 'nor one sealed under another key');
+  assert.equal(await openProteus({}, PROTEUS), null);
+  for (const bad of ['http://proteus.test', 'https://localhost:8080', 'https://192.168.1.4', 'https://user:pw@proteus.test', 'https://proteus.test/?a=1', 'not a url'])
+    assert.equal(await sealProteus(ENV, {url: bad, secret: SECRET}), null, bad);
+  assert.equal(await sealProteus(ENV, {url: 'https://proteus.test', secret: ''}), null);
+  assert.equal(await sealProteus({}, {url: 'https://proteus.test', secret: SECRET}), null, 'no CONFIG_KEY, no links');
+  // The page: plain words, no em dashes, no link or secret in it.
+  const page = await (await worker.fetch(new Request('https://pithos.test/configure'), ENV)).text();
+  assert.match(page, /Check Proteus/); assert.match(page, /Make my install link/); assert.match(page, /1 title in 100/);
+  assert.ok(!page.includes('\u2014'), 'no em dashes');
+  assert.equal((await worker.fetch(new Request(`https://pithos.test/c/${PROTEUS}/configure`), ENV)).status, 200, "Stremio's Configure on a link");
+  assert.ok(!(await (await worker.fetch(new Request(`https://pithos.test/c/${PROTEUS}/configure`), ENV)).text()).includes('proteus.test'), 'the page never shows the Proteus a link carries');
+  const post = (path, body, env = ENV) => worker.fetch(new Request(`https://pithos.test${path}`, {method: 'POST', body: JSON.stringify(body)}), env);
+  let made = await post('/configure/link', {url: 'https://proteus.test', secret: SECRET});
+  let answer = await made.json();
+  assert.equal(made.status, 200);
+  assert.match(answer.link, /^https:\/\/pithos\.test\/c\/[A-Za-z0-9_-]{40,}\/manifest\.json$/, 'the link shape');
+  assert.deepEqual(await openProteus(ENV, answer.link.split('/')[4]), {url: 'https://proteus.test', secret: SECRET});
+  assert.equal(made.headers.get('access-control-allow-origin'), null, 'only the page itself uses these');
+  assert.equal((await post('/configure/link', {url: 'http://proteus.test', secret: SECRET})).status, 400);
+  assert.equal((await post('/configure/link', {url: 'https://proteus.test', secret: SECRET}, {})).status, 503);
+  assert.equal((await post(`/c/${PROTEUS}/configure/link`, {url: 'https://proteus.test', secret: SECRET})).status, 405);
 
   // ---------- A title the TV app misses: the phone app through Proteus ----------
   const toProteus = (from) => calls.slice(from).filter(c => c.u.host === 'proteus.test');
@@ -197,9 +233,10 @@ try {
   assert.deepEqual(got.streams, []);
   assert.deepEqual(lines, [{pithos: 'miss', imdb: 'tt2000001', type: 'series'}], 'no phone field without a Proteus');
   assert.equal(toProteus(from).length, 0);
-  lines = await logged(async () => {got = await get('/stream/series/tt2000001:1:3.json', {PROTEUS_URL: 'https://proteus.test'});});
-  assert.deepEqual([got.streams, lines], [[], [{pithos: 'miss', imdb: 'tt2000001', type: 'series'}]]);
-  assert.equal(toProteus(from).length, 0, 'one secret alone is no Proteus');
+  // A link whose token doesn't open (changed, or sealed under another key) plays as the plain link, and says so.
+  lines = await logged(async () => {got = await get('/stream/series/tt2000001:1:3.json', flipped);});
+  assert.deepEqual([got.streams, lines], [[], [{pithos: 'miss', imdb: 'tt2000001', type: 'series', link: 'unreadable'}]]);
+  assert.equal(toProteus(from).length, 0, 'a changed token asks no Proteus');
   // Found: the phone app names the title's id; its files come from the TV app.
   from = calls.length;
   lines = await logged(async () => {got = await get('/stream/series/tt2000002:1:1.json', PROTEUS);});
@@ -234,25 +271,25 @@ try {
   // Not found: a miss, kept 12 hours, and the phone app is not asked again.
   mode = 'gone'; proteus = 'none';
   lines = await logged(async () => {got = await get('/stream/series/tt2000003:1:1.json', PROTEUS);});
-  assert.deepEqual([got.streams, lines], [[], [{pithos: 'miss', imdb: 'tt2000003', type: 'series', phone: 'none'}]]);
+  assert.deepEqual([got.streams, lines], [[], [{pithos: 'miss', imdb: 'tt2000003', type: 'series', phone: 'none', link: 'proteus'}]]);
   await new Promise(r => setTimeout(r, 5));
   from = calls.length;
   lines = await logged(async () => {got = await get('/stream/series/tt2000003:1:2.json', PROTEUS);});
-  assert.deepEqual([got.streams, lines, toProteus(from).length], [[], [{pithos: 'miss', imdb: 'tt2000003', type: 'series', phone: 'none'}], 0]);
+  assert.deepEqual([got.streams, lines, toProteus(from).length], [[], [{pithos: 'miss', imdb: 'tt2000003', type: 'series', phone: 'none', link: 'proteus'}], 0]);
   // Down (the computer is off) or refusing the secret: a miss, never an error to the app; asked again next time.
   proteus = 'down';
   lines = await logged(async () => {got = await get('/stream/series/tt2000004:1:1.json', PROTEUS);});
-  assert.deepEqual([got.streams, lines], [[], [{pithos: 'miss', imdb: 'tt2000004', type: 'series', phone: 'failed'}]]);
+  assert.deepEqual([got.streams, lines], [[], [{pithos: 'miss', imdb: 'tt2000004', type: 'series', phone: 'failed', link: 'proteus'}]]);
   proteus = 'found';
   got = await get('/stream/series/tt2000004:1:2.json', PROTEUS);
   assert.equal(got.streams[0].url, 'https://cdn.test/4242-1x2.mp4?sign=a&t=1', 'a failed Proteus is asked again');
-  lines = await logged(async () => {got = await get('/stream/series/tt2000007:1:1.json', {...PROTEUS, PROTEUS_SECRET: 'wrong'});});
-  assert.deepEqual([got.streams, lines], [[], [{pithos: 'miss', imdb: 'tt2000007', type: 'series', phone: 'failed'}]]);
+  lines = await logged(async () => {got = await get('/stream/series/tt2000007:1:1.json', WRONG);});
+  assert.deepEqual([got.streams, lines], [[], [{pithos: 'miss', imdb: 'tt2000007', type: 'series', phone: 'failed', link: 'proteus'}]]);
   // Slow (asleep): the answer waits about 4 s, then goes out as a miss; the lookup goes on and keeps what it finds.
   proteus = 'slow';
   const waits = [], started = Date.now();
   lines = await logged(async () => {got = await get('/stream/movie/tt2000005.json', PROTEUS, waits);});
-  assert.deepEqual([got.streams, lines], [[], [{pithos: 'miss', imdb: 'tt2000005', type: 'movie', phone: 'slow'}]]);
+  assert.deepEqual([got.streams, lines], [[], [{pithos: 'miss', imdb: 'tt2000005', type: 'movie', phone: 'slow', link: 'proteus'}]]);
   assert.ok(Date.now() - started < 4500, 'the answer does not wait on Proteus past 4 s');
   await logged(() => Promise.all(waits));
   proteus = 'down'; from = calls.length;
@@ -262,7 +299,15 @@ try {
   // Nothing logged carries the Proteus URL, its secret, or a link.
   const all = [], realLog = console.log; console.log = (line) => all.push(line);
   try {proteus = 'found'; await get('/stream/series/tt2000009:1:1.json', PROTEUS);} finally {console.log = realLog;}
-  assert.ok(all.length && all.every(line => !/proteus\.test|test-secret|\/s\/|https?:/.test(line)), 'no Proteus URL, secret or link in the log');
+  assert.ok(all.length && all.every(line => !/proteus\.test|test-secret|\/s\/|https?:/.test(line) && !line.includes(PROTEUS)), 'no Proteus URL, secret, link or token in the log');
+  // Check Proteus: the same id-only lookup, through the Proteus given; each failure said in plain words.
+  const check = async (body) => (await post('/configure/check', body)).json();
+  answer = await check({url: 'https://proteus.test', secret: SECRET});
+  assert.deepEqual([answer.ok, /ready/.test(answer.message)], [true, true]);
+  assert.match((await check({url: 'https://proteus.test', secret: 'wrong'})).message, /turned this secret away/);
+  proteus = 'down';
+  assert.match((await check({url: 'https://proteus.test', secret: SECRET})).message, /didn’t answer at that URL/);
+  assert.match((await check({url: 'ftp://proteus.test', secret: SECRET})).message, /https URL/);
 } finally {
   globalThis.fetch = realFetch;
 }

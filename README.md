@@ -4,7 +4,8 @@ Watch MovieBox films and series in Stremio, AIOStreams or AIOHub. Open a title, 
 it, one per quality, best first. Each is a plain link your app plays straight from MovieBox.
 
 Add `https://pithos.miraclx.workers.dev/manifest.json` to Stremio, as a custom addon in AIOStreams, or under
-**+ Add a source by link** in AIOHub. There is nothing to set up.
+**+ Add a source by link** in AIOHub. There is nothing to set up. If you run Proteus, you can also make a link of
+your own that finds a few more titles (see below).
 
 ## How it works
 
@@ -52,22 +53,27 @@ In a sample of 278 titles, 3 were found this way only. The phone app's API refus
 (403), and the website's API refuses Cloudflare (429), so Pithos can't search them from where it runs.
 
 [Proteus](https://github.com/miraclx/proteus) can. It is a small relay you run on a computer of yours, on a network
-MovieBox answers. Give the Worker its address and secret, and when the TV app has no title of that name (or only a
-different film of it), Pithos asks MovieBox's phone app through Proteus for the title's id. Then it plays the title
-from the TV app as usual. Only that one search goes through your computer: playing never does, and once a title is
-found it is kept for 7 days like any other, so your computer is asked about each title once.
+MovieBox answers. Open `https://pithos.miraclx.workers.dev/configure` (or **Configure** on Pithos in Stremio), enter
+the URL and secret Proteus printed, press **Check Proteus** to see it find a title, then **Make my install link**.
+Your link looks like `https://pithos.miraclx.workers.dev/c/<token>/manifest.json`; add it in place of the plain one.
+The token is your Proteus URL and secret, sealed so that no one holding the link can read them, and changed by even
+one character it no longer opens. Keep the link to yourself all the same: anyone with it can make Pithos ask your
+Proteus. Pithos keeps no one's Proteus anywhere else.
 
-    npx wrangler secret put PROTEUS_URL
-    npx wrangler secret put PROTEUS_SECRET
+With your link, when the TV app has no title of that name (or only a different film of it), Pithos asks MovieBox's
+phone app through your Proteus for the title's id. Then it plays the title from the TV app as usual. Only that one
+search goes through your computer: playing never does, and once a title is found it is kept for 7 days like any
+other, for everyone, so your computer is asked about each title once.
 
 Your computer may be asleep or off. Pithos waits for it about 4 seconds, then answers without the title, and the
 search carries on: if it finds the title, the next time someone opens it, it plays. A Proteus that doesn't answer
-at all is asked again next time. Without these two secrets Pithos works exactly as before, and a title the TV app
-doesn't list isn't found.
+at all is asked again next time. Everything else plays as usual either way. A link whose token doesn't open (if the
+Worker's `CONFIG_KEY` changes) plays as the plain link.
 
 The Workers log has one line for each title found this way (`"pithos":"phone"`) and one for each title found by
 neither (`"pithos":"miss"`). With a Proteus, the miss line also says why: the phone app hasn't it either (`none`),
-your computer took too long (`slow`), or it didn't answer or turned the secret away (`failed`).
+your computer took too long (`slow`), or it didn't answer or turned the secret away (`failed`). Lines from a
+person's link say `"link":"proteus"`, or `"link":"unreadable"` when its token didn't open.
 
 ## Plan B, if the TV app closes
 
@@ -84,7 +90,11 @@ run live` checks a deployed one.
 
 ## Run your own
 
+    npx wrangler secret put CONFIG_KEY
     npx wrangler deploy
+
+`CONFIG_KEY` is any long random text. It seals the links people make on `/configure`; without it Pithos works, and
+`/configure` can't make links.
 
 ## Contributing
 

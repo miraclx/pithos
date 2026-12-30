@@ -2,17 +2,20 @@
    For each title it asks Cinemeta for the title's name, then MovieBox's TV app for the title (its search, then its browse
    list) and for the title's files. Each file is a plain link to MovieBox's CDN that any app plays as it is (29 Dec 2026: any user agent or
    none, no Referer, from any network, and a link fetched on one network plays on another). A title the TV app doesn't list
-   is looked up in MovieBox's phone app through Proteus, when the Worker has one; its files still come from the TV app. */
+   is looked up in MovieBox's phone app through the person's own Proteus, when their link carries one; its files still come
+   from the TV app. */
 
 const MANIFEST = {
   id: 'org.aiohub.pithos',
-  version: '2.1.0',
+  version: '2.2.0',
   name: 'Pithos',
   description: 'MovieBox streams for Stremio.',
   resources: ['stream'],
   types: ['movie', 'series'],
   idPrefixes: ['tt'],
   catalogs: [],
+  // Stremio's Configure opens /configure, where a person who runs Proteus makes their own link. The same on every link.
+  behaviorHints: {configurable: true, configurationRequired: false},
 };
 
 /* MovieBox's TV app: its API checks each request's signature, made with the app's key, and needs no login (29 Dec). */
@@ -166,8 +169,8 @@ async function cinemeta(ctx, type, imdbId) {
 /* ---------- MovieBox's phone app, through Proteus, for a title the TV app doesn't list ---------- */
 /* About 1 title in 100 is in neither the TV app's search nor its browse list, though the TV app plays it by its id (30 Dec
    2026: "The Wedding Party" (2016), "Friends Sex and Games"). The phone app's search lists them, but its API turns away
-   Cloudflare (440) and GitHub (403). So when this Pithos has a Proteus (the Worker's secrets PROTEUS_URL and
-   PROTEUS_SECRET), a title the TV app misses is searched for there, through Proteus, on a computer MovieBox answers. Only
+   Cloudflare (440) and GitHub (403). So when a person's link carries their Proteus (made on /configure), a
+   title the TV app misses is searched for there, through Proteus, on a computer MovieBox answers. Only
    the search goes through it: the title's id comes back, and its files come from the TV app as always, so playing never
    needs that computer. Without a Proteus, a miss is a miss. */
 const PHONE_HOSTS = ['https://api3.aoneroom.com', 'https://api4.aoneroom.com', 'https://api5.aoneroom.com', 'https://api6.aoneroom.com'];
@@ -375,7 +378,8 @@ const matchPut = (type, imdbId, value, seconds) => cachePut(matchKey(type, imdbI
 /* A title not found, kept 12 hours with Cinemeta's answer, so a Proteus can still be asked for it without asking Cinemeta
    or the TV app again. asked: the phone app was asked (or the title it named was another film), so it isn't asked again. */
 const keepNone = (type, imdbId, meta, asked = false) => matchPut(type, imdbId, {none: true, meta, ...(asked ? {asked: true} : {})}, NONE_S);
-/* The streams for one Stremio id. Only MovieBox's real answers are kept, for 5 minutes; a failure is asked again. */
+/* The streams for one Stremio id. Only MovieBox's real answers are kept, for 5 minutes; a failure is asked again. A miss
+   kept for a link without a Proteus is no miss for a link with one, so the two are kept apart. */
 // A language MovieBox names that has no code here ("Swahili dub"): shown by its name, unknown to an aggregator.
 const namedAudio = (name) => {const said = String(name ?? '').replace(/\s*(dub|sub)$/i, '').trim(); return said && !/^original/i.test(said) ? ['', said, ''] : null;};
 // Work that may finish after the answer: kept past it by the Worker's waitUntil when there is one.
@@ -465,7 +469,7 @@ async function serve(ctx, type, imdbId, match, isMovie, se, ep) {
 }
 
 export async function streamsFor(ctx, type, id) {
-  const [imdbId, s, e] = id.split(':'), isMovie = type === 'movie', key = `${type}:${id}`;
+  const [imdbId, s, e] = id.split(':'), isMovie = type === 'movie', key = `${ctx.proteus ? 'phone' : 'tv'}:${type}:${id}`;
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < CACHE_MS) {ctx.said.push('cache'); if (!hit.streams.length) ctx.miss = true; return hit.streams;}
   const remember = (streams) => {
@@ -505,27 +509,171 @@ export async function streamsFor(ctx, type, id) {
   }
 }
 
+/* ---------- a person's own Proteus, sealed in their install link ---------- */
+/* Pithos is shared, so it keeps no one's Proteus. A person who runs one makes their own link on /configure:
+   /c/<token>/manifest.json. The token is their Proteus URL and secret, sealed with the Worker's CONFIG_KEY: AES-256-GCM
+   (a key from SHA-256 of CONFIG_KEY, a random 12-byte nonce), base64url of the nonce and the sealed bytes. GCM is
+   authenticated, so a token changed by one bit doesn't open, and no one holding the link can read the Proteus out of
+   it. A token that doesn't open (changed, or sealed under another key) plays as the plain link: Proteus only ever adds. */
+const PRIVATE_V4 = (host) => {
+  const parts = host.split('.').map(Number);
+  if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) return true;
+  const [a, b, c] = parts;
+  return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168) || (a === 192 && b === 0 && c === 0) || a >= 224;
+};
+/* A Proteus URL: https, a public host, no credentials, query or fragment. */
+export function cleanProteusUrl(value) {
+  if (typeof value !== 'string' || value.length > 500) return null;
+  let url; try {url = new URL(value.trim());} catch {return null;}
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || !host) return null;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return null;
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host) && PRIVATE_V4(host)) return null;
+  if (host.includes(':') && (host === '::' || host === '::1' || host.startsWith('::ffff:') || /^f[cd]/.test(host) || /^fe[89ab]/.test(host))) return null;
+  return url.toString().replace(/\/+$/, '');
+}
+const cleanSecret = (value) => typeof value === 'string' && value.length > 0 && value.length <= 1024 && !/[\u0000-\u001f\u007f]/.test(value) ? value : null;
+const sealKey = async (env) => typeof env?.CONFIG_KEY === 'string' && env.CONFIG_KEY
+  ? crypto.subtle.importKey('raw', await crypto.subtle.digest('SHA-256', enc(env.CONFIG_KEY)), {name: 'AES-GCM'}, false, ['encrypt', 'decrypt']) : null;
+export async function sealProteus(env, proteus) {
+  const url = cleanProteusUrl(proteus?.url), secret = cleanSecret(proteus?.secret), key = await sealKey(env);
+  if (!url || !secret || !key) return null;
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-GCM', iv: nonce}, key, enc(JSON.stringify({v: 2, url, secret}))));
+  const out = new Uint8Array(12 + sealed.length); out.set(nonce); out.set(sealed, 12);
+  return b64url(out);
+}
+export async function openProteus(env, token) {
+  if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{40,4096}$/.test(token)) return null;
+  const key = await sealKey(env).catch(() => null);
+  if (!key) return null;
+  try {
+    const bytes = Uint8Array.from(atob(token.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - token.length % 4) % 4)), ch => ch.charCodeAt(0));
+    const got = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name: 'AES-GCM', iv: bytes.subarray(0, 12)}, key, bytes.subarray(12))));
+    const url = got?.v === 2 ? cleanProteusUrl(got.url) : null, secret = got?.v === 2 ? cleanSecret(got.secret) : null;
+    return url && secret ? {url, secret} : null;
+  } catch {return null;}
+}
+
+/* Check Proteus: the same id-only lookup a missed title makes (the phone app's search, for "Elf"), through it. */
+const CHECK_SAYS = [
+  [/bad signature/, 'Proteus turned this secret away. Copy it again from ~/.config/proteus/secret on that computer.'],
+  [/expired/, 'Proteus saw the check as expired. Set the clock right on that computer.'],
+  [/bad header|unknown field/, 'This Proteus is too old for Pithos. Update Proteus on that computer.'],
+  [/Proteus did not answer/, 'Proteus didn’t answer at that URL. Check it’s running, and that the URL is the one it printed.'],
+  [/out of time/, 'Proteus took too long to answer. Check the computer is awake, then try again.'],
+];
+async function checkProteus(proteus, said = []) {
+  try {
+    const items = await phoneSearch({proteus, said, deadline: Date.now() + 15000}, 'elf');
+    return items.some(item => item?.subjectId)
+      ? {ok: true, message: 'Proteus is ready: it took the secret and found a title on MovieBox’s phone app.'}
+      : {ok: false, message: 'Proteus answered, but MovieBox’s phone app found nothing. Try again in a few minutes.'};
+  } catch (error) {
+    const said = String(error?.message ?? error);
+    return {ok: false, message: CHECK_SAYS.find(([pattern]) => pattern.test(said))?.[1] ?? 'Proteus answered, but MovieBox’s phone app didn’t answer from that computer.'};
+  }
+}
+
+const escapeHtml = (value) => String(value).replace(/[&<>"']/g, ch => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[ch]));
+/* The page: no link, Proteus details or secret are ever put in it. */
+const configurePage = (origin) => `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><title>Pithos: add your Proteus</title>
+<style>
+:root {color-scheme: light dark; --bg: #0d0e12; --card: #171922; --line: #2a2e3d; --text: #eef0f6; --muted: #9aa1b5; --accent: #7c9cff; --ok: #6fd39b; --bad: #ff8a8a; --btn: #24283a; --field: #10121a}
+@media (prefers-color-scheme: light) {:root {--bg: #f5f6fa; --card: #fff; --line: #dde1ea; --text: #181b24; --muted: #5f677c; --accent: #365fd6; --ok: #197a4c; --bad: #b32626; --btn: #eef1f7; --field: #fff}}
+* {box-sizing: border-box} body {margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, -apple-system, Segoe UI, sans-serif}
+main {max-width: 720px; margin: 0 auto; padding: 32px 20px 48px} h1 {font-size: 30px; margin: 0 0 8px} p {margin: 8px 0} .muted {color: var(--muted); font-size: 14px}
+.card {background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; margin: 16px 0}
+label {display: block; font-weight: 600; font-size: 14px; margin: 12px 0 5px} input {width: 100%; padding: 11px 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--field); color: var(--text); font: inherit}
+.actions {display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 16px} button, .button {padding: 10px 15px; border-radius: 9px; border: 1px solid var(--line); background: var(--btn); color: var(--text); font: inherit; font-size: 14px; font-weight: 600; text-decoration: none; cursor: pointer}
+.primary {background: var(--accent); border-color: var(--accent); color: #fff} button:disabled {opacity: .55} code {display: block; overflow-wrap: anywhere; padding: 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--field); font: 13px/1.45 ui-monospace, Menlo, monospace}
+p code {display: inline; padding: 1px 5px} .status {min-height: 22px; margin-top: 10px; font-size: 14px; color: var(--muted)} .ok {color: var(--ok)} .bad {color: var(--bad)} a {color: var(--accent)} [hidden] {display: none}
+</style></head><body><main>
+<h1>Pithos and your Proteus</h1>
+<p>Pithos finds MovieBox films and series through MovieBox’s TV app, and needs nothing else. About 1 title in 100 isn’t listed there, though the TV app plays it. If you run <a href="https://github.com/miraclx/proteus">Proteus</a> on a computer of yours, Pithos can ask MovieBox’s phone app through it for those few titles.</p>
+<p class="muted">Only that one search goes through your computer, once for each title. Video never does. When the computer is asleep or off, Pithos plays everything else as usual.</p>
+<div class="card">
+<label for="url">Proteus URL</label><input id="url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://proteus.example.com">
+<label for="secret">Proteus secret</label><input id="secret" type="password" autocomplete="off" spellcheck="false" placeholder="The secret Proteus printed">
+<p class="muted">Proteus also keeps it in <code>~/.config/proteus/secret</code> on that computer.</p>
+<div class="actions"><button id="check" type="button">Check Proteus</button><button id="make" type="button" class="primary">Make my install link</button></div>
+<div id="status" class="status" role="status"></div>
+</div>
+<div id="done" class="card" hidden>
+<p>Your install link. Add it in Stremio, or paste it into AIOStreams or AIOHub in place of the plain one. Keep it to yourself: it carries your Proteus, sealed.</p>
+<code id="link"></code>
+<div class="actions"><a id="install" class="button primary" href="#">Install in Stremio</a><button id="copy" type="button">Copy link</button></div>
+</div>
+<p class="muted">Without a Proteus, use the plain link: <code>${escapeHtml(origin)}/manifest.json</code></p>
+</main><script>
+const $ = (id) => document.getElementById(id), status = $('status');
+const say = (text, kind = '') => {status.textContent = text; status.className = 'status ' + kind;};
+const ask = async (path) => {
+  const res = await fetch(path, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({url: $('url').value, secret: $('secret').value})});
+  return res.json().catch(() => ({ok: false, message: 'Pithos didn’t answer. Try again.'}));
+};
+async function run(button, path, waiting, then) {
+  button.disabled = true; say(waiting);
+  try {const got = await ask(path); say(got.message ?? '', got.ok ? 'ok' : 'bad'); if (got.ok && then) then(got);}
+  catch {say('Pithos didn’t answer. Try again.', 'bad');}
+  finally {button.disabled = false;}
+}
+$('check').onclick = () => run($('check'), '/configure/check', 'Asking MovieBox through your Proteus…');
+$('make').onclick = () => run($('make'), '/configure/link', 'Making your link…', (got) => {
+  $('link').textContent = got.link; $('install').href = got.link.replace(/^https?:/, 'stremio:'); $('done').hidden = false;
+});
+$('copy').onclick = () => navigator.clipboard.writeText($('link').textContent).then(() => say('Copied.', 'ok'));
+</script></body></html>`;
+const html = (body) => new Response(body, {headers: {'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY'}});
+/* What the page sends: a Proteus URL and secret, as JSON, small. */
+async function proteusFrom(request) {
+  const text = await request.text().catch(() => '');
+  if (text.length > 4096) return {error: 'That is too long to be a Proteus URL and secret.'};
+  let got; try {got = JSON.parse(text);} catch {got = null;}
+  const url = cleanProteusUrl(got?.url), secret = cleanSecret(got?.secret);
+  if (!url) return {error: 'Enter the https URL Proteus printed.'};
+  if (!secret) return {error: 'Enter the secret Proteus printed.'};
+  return {proteus: {url, secret}};
+}
+
 const json = (body, status = 200) => new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*', 'cache-control': 'no-store'}});
+/* The page's own answers: same origin only, so no other site can use this Worker to reach a Proteus. */
+const pageJson = (body, status = 200) => new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store'}});
 export default {
   async fetch(request, env, execution) {
     const url = new URL(request.url);
+    // A person's own link carries their Proteus: /c/<token>/... Everything after it is as on the plain link.
+    const linked = /^\/c\/([A-Za-z0-9_-]{1,4096})(\/.*)$/.exec(url.pathname);
+    const path = linked ? linked[2] : url.pathname;
+    if (request.method === 'POST' && !linked && (path === '/configure/check' || path === '/configure/link')) {
+      const got = await proteusFrom(request);
+      if (got.error) return pageJson({ok: false, message: got.error}, 400);
+      if (path === '/configure/check') return pageJson(await checkProteus(got.proteus));
+      const token = await sealProteus(env, got.proteus);
+      if (!token) return pageJson({ok: false, message: 'This Pithos can’t make links: its CONFIG_KEY isn’t set.'}, 503);
+      return pageJson({ok: true, message: 'Your link is ready. Install it in place of the plain one.', link: `${url.origin}/c/${token}/manifest.json`});
+    }
     if (request.method !== 'GET' && request.method !== 'HEAD') return json({error: 'Method not allowed'}, 405);
-    const path = url.pathname;
     if (path === '/healthz') return new Response('ok');
+    if (path === '/configure') return html(configurePage(url.origin));
     if (path === '/' || path === '/manifest.json') return json(MANIFEST);
     const match = /^\/stream\/(movie|series)\/(tt\d+(?::\d+:\d+)?)\.json$/.exec(decodeURIComponent(path));
     if (!match) return json({error: 'Not found'}, 404);
     const started = Date.now();
-    // A Proteus, when the Worker has both secrets: asked only for a title the TV app misses. Neither is ever logged.
-    const proteus = env?.PROTEUS_URL && env?.PROTEUS_SECRET ? {url: String(env.PROTEUS_URL).trim().replace(/\/+$/, ''), secret: String(env.PROTEUS_SECRET)} : null;
+    // The link's Proteus, asked only for a title the TV app misses. A token that doesn't open plays as the plain link.
+    const proteus = linked ? await openProteus(env, linked[1]) : null;
     const ctx = {deadline: started + BUDGET, said: [], home: url.origin, proteus, waitUntil: execution?.waitUntil?.bind(execution)};
     const streams = await streamsFor(ctx, match[1], match[2]);
-    // One line a lookup for Workers logs: where it ran, what each call answered, how many files. Never a link.
+    // One line a lookup for Workers logs: where it ran, what each call answered, how many files. Never a link, never a
+    // Proteus. link: proteus (a link with a Proteus), unreadable (a link whose token didn't open).
     // A title found by neither MovieBox's TV app nor (with a Proteus) its phone app, one line an ask, to count what is
     // missed. phone, with a Proteus: none (the phone app hasn't it either, or has only another film), slow (no answer in
     // time; the lookup goes on), failed (Proteus didn't answer, or refused).
-    if (ctx.miss) console.log(JSON.stringify({pithos: 'miss', imdb: match[2].split(':')[0], type: match[1], ...(ctx.phone ? {phone: ctx.phone} : {})}));
-    console.log(JSON.stringify({pithos: 'lookup', colo: request.cf?.colo, id: match[2], said: ctx.said, files: streams.filter(s => s.url).length, ms: Date.now() - started}));
+    const link = linked ? {link: proteus ? 'proteus' : 'unreadable'} : {};
+    if (ctx.miss) console.log(JSON.stringify({pithos: 'miss', imdb: match[2].split(':')[0], type: match[1], ...(ctx.phone ? {phone: ctx.phone} : {}), ...link}));
+    console.log(JSON.stringify({pithos: 'lookup', colo: request.cf?.colo, id: match[2], ...link, said: ctx.said, files: streams.filter(s => s.url).length, ms: Date.now() - started}));
     return json({streams});
   },
 };
