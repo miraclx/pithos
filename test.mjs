@@ -42,7 +42,24 @@ const named = streamsOf([{url: 'https://cdn.test/a.mp4?sign=1&t=1', resolution: 
 assert.deepEqual(named[0].behaviorHints, {filename: 'Elf (2003) 1080p H264.mp4', duration: 5803, bingeGroup: 'pithos|1080p'}, 'the title as a file name, and its length');
 assert.equal(streamsOf([{url: 'https://cdn.test/h.mp4?sign=1', resolution: '1080p', codec: 'h265'}])[0].behaviorHints.notWebReady, true, 'HEVC in MP4 is no web file');
 const dubbed = streamsOf([{url: 'https://cdn.test/a.mp4?sign=1&t=1', resolution: '1080p', duration: 1556, codec: 'h264'}], 'Attack on Titan S01E01', languageOf('en'));
-assert.deepEqual([dubbed[0].title, dubbed[0].behaviorHints.filename], ['1080p · MP4 · H264 · English', 'Attack on Titan S01E01 English 1080p H264.mp4'], 'a dub says its language');
+assert.deepEqual([dubbed[0].title, dubbed[0].behaviorHints.filename], ['1080p · MP4 · H264 · English', 'Attack on Titan S01E01 English 1080p H264.mp4'], 'a version says its language');
+// A dub says "Dubbed" after its language; the original never does. Checked with AIOStreams v2.39.4's own language
+// patterns (packages/core/src/parser/regex.ts: createRegex, createLanguageRegex), as its parser runs them on the file name
+// as sent and with its spaces made dots.
+const aioRegex = (pattern) => new RegExp(`(?<![^\\s\\[(_\\-.,])(${pattern})(?=[\\s\\[(\\)\\]_.\\-,]|$)`, 'i');
+const aioLanguage = (pattern) => aioRegex(`${pattern}(?![ .\\-_]?sub(title)?s?)`);
+const AIO = {Dubbed: aioLanguage('dub(s|bed|bing)?'), French: aioLanguage('french|fra|fr|vf|vff|vfi|vf2|vfq|truefrench'), English: aioLanguage('english|eng')};
+const aioLanguages = (filename) => [filename, filename.replace(/\s+/g, '.')].map(name => Object.keys(AIO).filter(language => AIO[language].test(name)));
+const jj2 = [{url: 'https://cdn.test/jj2.mp4?sign=1', resolution: '1080p', duration: 7200, codec: 'h264'}];
+const [original] = streamsOf(jj2, 'Jagun Jagun 2 (2026)', languageOf('yo'), false), [french] = streamsOf(jj2, 'Jagun Jagun 2 (2026)', languageOf('fr'), true);
+assert.equal(original.behaviorHints.filename, 'Jagun Jagun 2 (2026) 1080p H264.mp4', 'a Yoruba original: no language an aggregator knows, and no Dubbed');
+assert.equal(french.behaviorHints.filename, 'Jagun Jagun 2 (2026) French Dubbed 1080p H264.mp4');
+assert.deepEqual(aioLanguages(original.behaviorHints.filename), [[], []], 'the original parses as no dub');
+assert.deepEqual(aioLanguages(french.behaviorHints.filename), [['Dubbed', 'French'], ['Dubbed', 'French']], 'the dub parses as French and Dubbed');
+assert.match(original.description, /· Yoruba$/, 'people still see the original is in Yoruba');
+const [english] = streamsOf(jj2, 'Elf (2003)', languageOf('en'), false);
+assert.deepEqual(aioLanguages(english.behaviorHints.filename), [['English'], ['English']], 'an English original parses as English, never Dubbed');
+assert.equal(streamsOf(jj2, 'Mock (2026)', ['', 'Swahili', ''], true)[0].behaviorHints.filename, 'Mock (2026) Dubbed 1080p H264.mp4', 'a dub into a language no aggregator knows still says Dubbed');
 assert.deepEqual([dubOf('Elf'), dubOf('Jagun Jagun 2 (War of Warriors)'), dubOf('Squid Game [Hindi]'), dubOf('Lucifer [French dub]'), dubOf('Attack on Titan [English sub]'), dubOf('Kurumi-chan [Full episode]')], ['', '', 'Hindi', 'French', '', ''], 'only a dub into a language is a dub');
 assert.deepEqual([yearList(2016), yearList(2026), yearList(1975), yearList(null)], ['2010s', '2026', 'Other', null]);
 const asks = browseAsks({year: '2016', country: 'United States', genres: ['Crime', 'Drama', 'Fantasy', 'Mystery']}, false);
@@ -157,7 +174,7 @@ try {
   assert.deepEqual(said.map(line => JSON.parse(line)).filter(line => line.pithos === 'miss'), [{pithos: 'miss', imdb: 'tt1000009', type: 'movie'}]);
   mode = 'dub';
   got = await get('/stream/series/tt1000006:1:2.json');
-  assert.deepEqual(got.streams.map(s => [s.url, s.behaviorHints.filename]), [['https://cdn.test/88-1x2.mp4?sign=a&t=1', 'Mock Show S01E02 Japanese 1080p H264.mp4'], ['https://cdn.test/77-1x2.mp4?sign=a&t=1', 'Mock Show S01E02 English 1080p H264.mp4'], ['https://cdn.test/99-1x2.mp4?sign=a&t=1', 'Mock Show S01E02 Hindi 1080p H264.mp4']], 'every audio version, the original first; a subtitled one is not served twice');
+  assert.deepEqual(got.streams.map(s => [s.url, s.behaviorHints.filename]), [['https://cdn.test/88-1x2.mp4?sign=a&t=1', 'Mock Show S01E02 Japanese 1080p H264.mp4'], ['https://cdn.test/77-1x2.mp4?sign=a&t=1', 'Mock Show S01E02 English Dubbed 1080p H264.mp4'], ['https://cdn.test/99-1x2.mp4?sign=a&t=1', 'Mock Show S01E02 Hindi Dubbed 1080p H264.mp4']], 'every audio version, the original first; a subtitled one is not served twice');
   // The match is kept: another episode of the same show asks only for files (no Cinemeta, search or versions).
   await new Promise(r => setTimeout(r, 5));
   const asked = calls.length;

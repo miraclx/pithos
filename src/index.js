@@ -320,6 +320,9 @@ export const languageOf = (code) => LANGUAGE[String(code ?? '').toLowerCase()] ?
    from what MovieBox said:
    - behaviorHints.filename, named like a release ("Elf (2003) English 1080p H264.mp4"): the title, so it matches the title; the
      audio language when MovieBox names one the aggregator knows, so a dub ranks as a dub and the original as the original;
+     "Dubbed" after it on every dub ("Jagun Jagun 2 (2026) French Dubbed 1080p H264.mp4"), never on the original, so an
+     aggregator can rank dubs below the original even when the original's language is one it doesn't know (AIOStreams
+     v2.39.4 knows no Yoruba, and marks a stream "Original" only when it parses the title's original language from it);
      the resolution; the video codec.
    - behaviorHints.videoSize (getSize) when known, so size limits apply; behaviorHints.duration in seconds (getDuration), so with
      the size it has a bitrate, and its running time can be checked against the title's.
@@ -327,7 +330,7 @@ export const languageOf = (code) => LANGUAGE[String(code ?? '').toLowerCase()] ?
    - behaviorHints.bingeGroup, so an app playing the next episode keeps to Pithos at the same resolution; notWebReady for HEVC,
      which browsers can't play in MP4.
    Not known without reading the file, so not said: audio codec and channels, HDR or Dolby Vision, the release's source. */
-export function streamsOf(resources, name = '', audio = null) {
+export function streamsOf(resources, name = '', audio = null, dub = false) {
   const seen = new Set(), out = [];
   for (const file of [...resources].sort((a, b) => height(a) - height(b))) {
     let url;
@@ -340,7 +343,7 @@ export function streamsOf(resources, name = '', audio = null) {
     const subtitles = (file.captions ?? []).filter(caption => /^https:\/\//.test(String(caption.url))).map(caption => ({
       id: `pithos-${caption.captionId}`, url: caption.url, lang: languageOf(caption.languageCode ?? caption.language)?.[2] ?? String(caption.languageCode ?? caption.language ?? 'und')}));
     out.unshift({name: 'Pithos', title, description: `MovieBox · ${title}`, url: url.href, ...(subtitles.length ? {subtitles} : {}), behaviorHints: {
-      ...(name ? {filename: `${[name, audio?.[0], p, codec].filter(Boolean).join(' ')}.mp4`} : {}),
+      ...(name ? {filename: `${[name, audio?.[0], dub ? 'Dubbed' : '', p, codec].filter(Boolean).join(' ')}.mp4`} : {}),
       ...(size ? {videoSize: size} : {}), ...(seconds ? {duration: seconds} : {}),
       bingeGroup: `pithos|${p || 'file'}${audio?.[0] ? `|${audio[0]}` : ''}`, ...(hevc ? {notWebReady: true} : {})}});
   }
@@ -444,9 +447,9 @@ async function serve(ctx, type, imdbId, match, isMovie, se, ep) {
   const audios = versions.filter(item => item.type !== 1);
   const lead = audios.find(item => item.original);
   const served = [lead, ...audios.filter(item => item !== lead)].filter(Boolean).slice(0, MOST_VERSIONS)
-    .map(item => ({subjectId: item.subjectId, audio: languageOf(item.lanCode) ?? namedAudio(item.lanName)}));
+    .map(item => ({subjectId: item.subjectId, audio: languageOf(item.lanCode) ?? namedAudio(item.lanName), dub: !item.original}));
   if (!versions.some(item => String(item.subjectId) === String(picked.subjectId)) && served.length < MOST_VERSIONS)
-    served.push({subjectId: picked.subjectId, audio: dubOf(picked.title) ? Object.values(LANGUAGE).find(item => item[1] === dubOf(picked.title)) ?? null : null});
+    served.push({subjectId: picked.subjectId, audio: dubOf(picked.title) ? Object.values(LANGUAGE).find(item => item[1] === dubOf(picked.title)) ?? null : null, dub: Boolean(dubOf(picked.title))});
   const files = await Promise.all(served.map(one => filesOf(ctx, one.subjectId, se, ep).catch(() => [])));
   const named = isMovie ? `${meta.name}${meta.year ? ` (${meta.year})` : ''}` : `${meta.name} S${String(se).padStart(2, '0')}E${String(ep).padStart(2, '0')}`;
   // A film of this name from another year is MovieBox's dating (it often dates a title by when it was added) or another film.
@@ -458,7 +461,7 @@ async function serve(ctx, type, imdbId, match, isMovie, se, ep) {
     if (!fits) return null;
   }
   if (!match.kept) later(ctx, matchPut(type, imdbId, {...match, checked: true, kept: true}, MATCH_S));
-  return {streams: served.flatMap((one, n) => streamsOf(files[n], named, one.audio)), files};
+  return {streams: served.flatMap((one, n) => streamsOf(files[n], named, one.audio, one.dub)), files};
 }
 
 export async function streamsFor(ctx, type, id) {

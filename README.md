@@ -24,7 +24,10 @@ MovieBox keeps each audio language of a title as a title of its own. Pithos serv
 labelled with its language, the original first, so each person's audio setting picks.
 
 Each file is named like a release, "Elf (2003) English 1080p H264.mp4", so an aggregator can rank it: the name carries
-the file's audio language, its resolution and its codec. Each file also carries its length, and the original's files
+the file's audio language, its resolution and its codec. A dub also says so right after its language, "Jagun Jagun 2
+(2026) French Dubbed 1080p H264.mp4", and the original never does, so an aggregator can rank dubs below the original
+even when the original's language is one it doesn't know, like Yoruba. People still see that language in the stream's
+description. Each file also carries its length, and the original's files
 their subtitles in about 14 languages. A film's file carries its size in bytes too, so size limits and bitrate work on
 it. An episode's file goes out with no size: the TV app's download list holds only empty entries for a series (30 Dec),
 and its CDN refuses requests from Cloudflare's servers.
