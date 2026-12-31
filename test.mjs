@@ -1,7 +1,7 @@
 // Offline tests: no network. npm test
 import assert from 'node:assert/strict';
 import {createHash, createHmac} from 'node:crypto';
-import worker, {browseAsks, dubOf, languageOf, hmacMd5B64, yearList, isStandIn, md5Hex, openProteus, pickCandidate, sealProteus, streamsFor, streamsOf, tvSignature} from './src/index.js';
+import worker, {browseAsks, dubOf, languageOf, hmacMd5B64, yearList, isStandIn, md5Hex, openProteus, pickCandidate, sealProteus, sizeOf, sizesFrom, streamsFor, streamsOf, tvSignature, webSlug} from './src/index.js';
 
 assert.equal(md5Hex('abc'), createHash('md5').update('abc').digest('hex'));
 assert.equal(md5Hex(''), 'd41d8cd98f00b204e9800998ecf8427e');
@@ -66,6 +66,27 @@ const asks = browseAsks({year: '2016', country: 'United States', genres: ['Crime
 assert.equal(asks.length, 12, '3 genres, 4 pages each');
 assert.deepEqual(asks[0], {channelId: 2, sort: 'Latest', perPage: 50, year: '2010s', country: 'United States', genre: 'Crime', page: 1});
 
+// The website's slug for a title: its id in base 62, least significant digit first (31 Dec: the slugs of Snowpiercer's
+// and Breaking Bad's pages on h5.aoneroom.com).
+assert.deepEqual([webSlug('352635356375831584'), webSlug('6207982430134357800'), webSlug(0), webSlug(61), webSlug(62)], ['gmpNqcz43q', 'ej6Bp0MCAo7', '0', 'Z', '01']);
+assert.deepEqual([webSlug('not an id'), webSlug(-1)], ['', '']);
+// Matching a size to a file: the same resolution, and the same path on the CDN when both name one (hosts differ: the
+// website lists bcdnxw, play-info bcdnt, 31 Dec).
+const listedSizes = sizesFrom([
+  {resolution: 1080, size: '691985996', url: 'https://bcdnxw.test/resource/ac17.mp4?sign=x'},
+  {resolution: 720, size: '384137013', url: 'https://bcdnxw.test/resource/72f2.mp4?sign=y'},
+  {resolution: 480, size: '0', url: 'https://bcdnxw.test/resource/7ad1.mp4'},
+  {resolution: '', size: '5', url: 'https://bcdnxw.test/resource/none.mp4'},
+]);
+assert.deepEqual(listedSizes, [{p: 1080, path: '/resource/ac17.mp4', size: 691985996}, {p: 720, path: '/resource/72f2.mp4', size: 384137013}], 'no link kept, nothing without a size or a resolution');
+assert.equal(sizeOf({resolution: '1080p', url: 'https://bcdnt.test/resource/ac17.mp4?sign=1&t=2'}, listedSizes), 691985996, 'same resolution, same path, another host');
+assert.equal(sizeOf({resolution: '1080p', url: 'https://bcdnt.test/resource/new1.mp4?sign=1'}, listedSizes), 0, 'a replaced file gets no size, not the old one');
+assert.equal(sizeOf({resolution: '480p', url: 'https://bcdnt.test/resource/7ad1.mp4'}, listedSizes), 0, 'a resolution the list has no size for');
+assert.equal(sizeOf({resolution: '720p', url: 'https://bcdnt.test/resource/ac17.mp4'}, listedSizes), 0, 'a path under another resolution is no match');
+assert.equal(sizeOf({resolution: '720p', url: 'https://bcdnt.test/x.mp4'}, [{p: 720, path: '', size: 9}]), 9, 'an entry with no path: its resolution alone');
+assert.equal(sizeOf({resolution: '720p', url: 'https://bcdnt.test/x.mp4'}, [{p: 720, path: '', size: 9}, {p: 720, path: '', size: 8}]), 0, 'two of a resolution and no path: none');
+assert.equal(sizeOf({resolution: '720p', url: 'https://bcdnt.test/x.mp4'}, null), 0);
+
 // End to end against a mock MovieBox.
 const realFetch = globalThis.fetch, calls = [];
 let mode = 'ok';
@@ -79,6 +100,18 @@ const SECRET = 'test-secret';
 const PROTEUS = await sealProteus(ENV, {url: 'https://proteus.test/', secret: SECRET});
 const WRONG = await sealProteus(ENV, {url: 'https://proteus.test', secret: 'wrong'});
 let proteus = 'found';
+// MovieBox's website, as it answers through Proteus: an episode's download list, its files at play-info's paths on another
+// host, each title's size its own. Empty unless the Referer names the title's slug, as MovieBox does. website: ok, slow
+// (after the answer's grace), region (403 "invalid region", as to Cloudflare).
+let website = 'ok';
+async function stubWebsite(target, claim, json) {
+  const id = target.searchParams.get('subjectId'), se = target.searchParams.get('se'), ep = target.searchParams.get('ep');
+  if (website === 'region') return json({code: 403, message: 'invalid region'}, 403);
+  if (website === 'slow') await sleep(1000);
+  const page = new URL(claim.h.referer);
+  const named = page.pathname.endsWith(`-${webSlug(id)}`) && page.searchParams.get('id') === id && claim.h['user-agent'] && claim.h['x-client-info'];
+  return json({code: 0, data: {downloads: named ? [{resolution: 1080, size: String(Number(id) * 1000 + Number(ep)), url: `https://cdnxw.test/${id}-${se}x${ep}.mp4?sign=w`}, {resolution: 720, size: '7', url: `https://cdnxw.test/${id}-720.mp4`}] : [], captions: []}});
+}
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 async function stubProteus(u, init, json) {
   if (proteus === 'down') throw new TypeError('fetch failed');
@@ -90,6 +123,7 @@ async function stubProteus(u, init, json) {
   if (init.body !== undefined && createHash('sha256').update(init.body).digest('base64url') !== claim.b) return new Response('body mismatch', {status: 403});
   const target = new URL(claim.u);
   if (proteus === 'slow') await sleep(4300);
+  if (target.host === 'h5.aoneroom.com') return stubWebsite(target, claim, json);
   if (target.pathname.endsWith('/tab-operating') || target.pathname.endsWith('/ranking-list')) return new Response(JSON.stringify({code: 0, data: {}}), {headers: {'content-type': 'application/json', 'x-user': JSON.stringify({token: 'tok1'})}});
   if (target.pathname.endsWith('/subject-api/search/v2')) {
     if (claim.h.authorization !== 'Bearer tok1') return json({code: 441, message: 'miss token'}, 441);
@@ -253,7 +287,8 @@ try {
   from = calls.length;
   got = await get('/stream/series/tt2000002:1:2.json', PROTEUS);
   assert.equal(got.streams[0].url, 'https://cdn.test/4242-1x2.mp4?sign=a&t=1');
-  assert.deepEqual(calls.slice(from).map(c => c.u.pathname.split('/').pop()), ['play-info', 'stream-captions'], 'a kept phone match asks the TV app for files only');
+  assert.deepEqual(calls.slice(from).filter(c => c.u.host !== 'proteus.test').map(c => c.u.pathname.split('/').pop()), ['play-info', 'stream-captions'], 'a kept phone match asks the TV app for files only');
+  assert.deepEqual(toProteus(from).map(c => new URL(claimOf(c).u).host), ['h5.aoneroom.com'], 'and Proteus for its sizes alone');
   // A title kept as not found before there was a Proteus is asked of it, without Cinemeta or the TV app's search again.
   from = calls.length;
   got = await get('/stream/series/tt2000001:1:2.json', PROTEUS);
@@ -308,6 +343,65 @@ try {
   proteus = 'down';
   assert.match((await check({url: 'https://proteus.test', secret: SECRET})).message, /didn’t answer at that URL/);
   assert.match((await check({url: 'ftp://proteus.test', secret: SECRET})).message, /https URL/);
+
+  // ---------- An episode's sizes: MovieBox's website through Proteus, never waited on ----------
+  const websiteAsks = (from) => toProteus(from).filter(c => new URL(claimOf(c).u).host === 'h5.aoneroom.com');
+  const traced = async (path, link, waits) => {const lines = [], log = console.log; console.log = (line) => lines.push(JSON.parse(line)); let got; try {got = await get(path, link, waits);} finally {console.log = log;} return {got, said: lines.find(line => line.pithos === 'lookup').said};};
+  mode = 'ok'; proteus = 'found'; website = 'ok';
+  from = calls.length;
+  let traced1 = await traced('/stream/series/tt3000001:1:4.json', PROTEUS);
+  assert.equal(traced1.got.streams[0].behaviorHints.videoSize, 77004, 'an episode gets its size, so bitrate follows');
+  assert.equal(websiteAsks(from).length, 1, 'one ask an episode');
+  const sizeClaim = claimOf(websiteAsks(from)[0]);
+  assert.deepEqual([sizeClaim.m, new URL(sizeClaim.u).pathname, Object.fromEntries(new URL(sizeClaim.u).searchParams)], ['GET', '/wefeed-h5-bff/web/subject/download', {subjectId: '77', se: '1', ep: '4'}]);
+  assert.match(traced1.said.find(line => line.startsWith('sizes')), /^sizes 1 of 1 from proteus \d+ ms$/);
+  assert.ok(calls.slice(from).some(c => c.u.pathname.endsWith('/play-info')) && !calls.slice(from).some(c => c.u.host === 'h5.aoneroom.com'), 'the website only ever through Proteus');
+  // Kept, for everyone: the plain link has the size too, and asks no one for it.
+  from = calls.length;
+  traced1 = await traced('/stream/series/tt3000001:1:4.json');
+  assert.equal(traced1.got.streams[0].behaviorHints.videoSize, 77004);
+  assert.ok(traced1.said.some(line => /^sizes 1 of 1 from memory \d+ ms$/.test(line)));
+  assert.equal(toProteus(from).length, 0);
+  // A film already has its size from the TV app: the website isn't asked.
+  from = calls.length;
+  got = await get('/stream/movie/tt3000002.json', PROTEUS);
+  assert.equal(got.streams[0].behaviorHints.videoSize, 1980007568);
+  assert.equal(toProteus(from).length, 0);
+  // Every version is its own title: each asked with its own slug, each file sized from its own title's list only.
+  mode = 'dub'; from = calls.length;
+  got = await get('/stream/series/tt3000003:1:1.json', PROTEUS);
+  assert.deepEqual(got.streams.map(s => [s.url.split('/').pop().split('?')[0], s.behaviorHints.videoSize]), [['88-1x1.mp4', 88001], ['77-1x1.mp4', 77001], ['99-1x1.mp4', 99001]]);
+  assert.deepEqual(websiteAsks(from).map(c => new URL(claimOf(c).h.referer).pathname).sort(), ['88', '77', '99'].map(id => `/movies/x-${webSlug(id)}`).sort());
+  // Slow (the computer asleep): the answer goes out without sizes, a grace after the files; the ask carries on and is kept.
+  mode = 'ok'; website = 'slow';
+  const sizeWaits = [], sizeStarted = Date.now();
+  traced1 = await traced('/stream/series/tt3000004:1:5.json', PROTEUS, sizeWaits);
+  assert.equal(traced1.got.streams[0].behaviorHints.videoSize, undefined);
+  assert.ok(Date.now() - sizeStarted < 700, 'the answer waits at most the grace for sizes');
+  assert.ok(traced1.said.some(line => /^sizes late \d+ ms$/.test(line)));
+  await Promise.all(sizeWaits);
+  from = calls.length;
+  got = await get('/stream/series/tt3000004:1:5.json');
+  assert.equal(got.streams[0].behaviorHints.videoSize, 77005, 'the late sizes are kept for the next ask');
+  assert.equal(toProteus(from).length, 0);
+  // The website refusing (as it refuses Cloudflare): no size, and kept as none, so it isn't asked again for a while.
+  website = 'region';
+  traced1 = await traced('/stream/series/tt3000005:1:6.json', PROTEUS);
+  assert.equal(traced1.got.streams[0].behaviorHints.videoSize, undefined);
+  assert.ok(traced1.said.some(line => /^sizes 0 of 1 from proteus \d+ ms website 403 code 403$/.test(line)));
+  traced1 = await traced('/stream/series/tt3000005:1:6.json');
+  assert.ok(traced1.said.some(line => /^sizes 0 of 1 from memory/.test(line)));
+  // Proteus down: no size, nothing kept, asked again next time; the answer is as without Proteus.
+  website = 'ok'; proteus = 'down';
+  traced1 = await traced('/stream/series/tt3000006:1:7.json', PROTEUS);
+  assert.deepEqual([traced1.got.streams.length, traced1.got.streams[0].behaviorHints.videoSize], [1, undefined]);
+  assert.ok(traced1.said.some(line => /^sizes failed Proteus did not answer \d+ ms$/.test(line)));
+  traced1 = await traced('/stream/series/tt3000006:1:7.json');
+  assert.ok(!traced1.said.some(line => line.startsWith('sizes')), 'nothing kept for a Proteus that did not answer');
+  // Two asks of one episode at once share one ask of the website.
+  proteus = 'found'; from = calls.length;
+  await logged(() => Promise.all([get('/stream/series/tt3000007:1:8.json', PROTEUS), get('/stream/series/tt3000007:1:8.json', PROTEUS)]));
+  assert.equal(websiteAsks(from).length, 1);
 } finally {
   globalThis.fetch = realFetch;
 }

@@ -3,11 +3,11 @@
    list) and for the title's files. Each file is a plain link to MovieBox's CDN that any app plays as it is (29 Dec 2026: any user agent or
    none, no Referer, from any network, and a link fetched on one network plays on another). A title the TV app doesn't list
    is looked up in MovieBox's phone app through the person's own Proteus, when their link carries one; its files still come
-   from the TV app. */
+   from the TV app. The same Proteus asks MovieBox's website for an episode's file sizes, which no app of MovieBox gives. */
 
 const MANIFEST = {
   id: 'org.aiohub.pithos',
-  version: '2.2.0',
+  version: '2.3.0',
   name: 'Pithos',
   description: 'MovieBox streams for Stremio.',
   resources: ['stream'],
@@ -140,10 +140,12 @@ const versionsOf = async (ctx, subjectId) => (await tv(ctx, '/wefeed-tv-bff/subj
 /* A title's files with what MovieBox says of each, read from its API only (no file is read):
    - size: play-info gives none. For a film, the app's download list (subject/resource) has each file's size and subtitles under
      the same resourceId (30 Dec: Elf's five sizes there are the CDN's own byte counts). For an episode that list holds only
-     placeholders, so it isn't asked, and an episode goes out with no size.
+     placeholders, so it isn't asked: an episode's sizes are the ones kept, or MovieBox's website's through the person's
+     Proteus (sizesFor), when they are in by the time the files are. Otherwise an episode goes out with no size.
    - subtitles: an episode's come from stream-captions, one call a file, all at once. Each link lasts 7 days (its CloudFront policy). */
 async function filesOf(ctx, subjectId, season, episode) {
   const film = !season && !episode;
+  const asked = Date.now(), sizing = film ? null : sizesFor(ctx, subjectId, season, episode);
   const [play, listed] = await Promise.all([
     tv(ctx, '/wefeed-tv-bff/subject/play-info', {subjectId, se: season, ep: episode}),
     film ? tv(ctx, '/wefeed-tv-bff/subject/resource', {subjectId, se: 0, ep: 0}, true).catch(() => null) : null,
@@ -151,8 +153,14 @@ async function filesOf(ctx, subjectId, season, episode) {
   const files = play.resources ?? [], byId = new Map((listed?.items ?? []).map(item => [String(item.resourceId), item]));
   const captions = film ? files.map(file => byId.get(String(file.resourceId))?.captions ?? [])
     : await Promise.all(files.map(file => tv(ctx, '/wefeed-tv-bff/subject/stream-captions', {subjectId, streamId: file.resourceId, se: season, ep: episode}, true).then(data => data.captions ?? [], () => [])));
-  const out = files.map((file, n) => ({...file, size: Number(byId.get(String(file.resourceId))?.size) || 0, captions: captions[n]}));
+  // The files are ready: the sizes get SIZE_GRACE more, never past the answer's own deadline.
+  let timer;
+  const sized = sizing && await Promise.race([sizing, new Promise(resolve => {timer = setTimeout(() => resolve({late: true}), Math.max(0, Math.min(SIZE_GRACE, ctx.deadline - Date.now() - 300)));})]).finally(() => clearTimeout(timer));
+  const out = files.map((file, n) => ({...file, size: Number(byId.get(String(file.resourceId))?.size) || (sized?.sizes ? sizeOf(file, sized.sizes) : 0), captions: captions[n]}));
   ctx.said.push(`files ${out.length} sized ${out.filter(file => file.size).length} subtitled ${out.filter(file => file.captions.length).length}`);
+  // One entry an episode's version, for the log: how many files got a size, from where, and how long the sizes took.
+  if (sized) ctx.said.push(sized.late ? `sizes late ${Date.now() - asked} ms` : sized.failed ? `sizes failed ${sized.failed} ${sized.ms} ms`
+    : `sizes ${out.filter(file => file.size).length} of ${out.length} from ${sized.from} ${sized.ms} ms${sized.said ? ` ${sized.said}` : ''}`);
   return out;
 }
 
@@ -199,8 +207,21 @@ export async function proteusLink(secret, claim) {
 /* Proteus's own one-line refusals (proteus src/main.rs). An answer that is none of these, no JSON and no success is a
    gateway's page: Proteus itself didn't answer. */
 const PROTEUS_SAYS = new Set(['malformed', 'bad signature', 'bad payload', 'no target', 'expired', 'bad method', 'bad header', 'bad rewrite', 'bad prefix', 'bad path', 'unknown field', 'target not allowed', 'body mismatch', 'body too large', 'body unreadable', 'method not allowed', 'target timed out', 'target unreachable']);
-/* One call to the phone app's API through Proteus: MovieBox's status, its JSON and the token it hands out. Throws when
-   Proteus didn't answer, or refused the link (a wrong secret, a clock off), so no other host is tried for nothing. */
+/* One request through the person's Proteus, its link allowing this URL, method and headers (and body) only: the answer,
+   its JSON and Proteus's own refusal, if any. Throws when Proteus didn't answer, or refused the link (a wrong secret, a
+   clock off), so nothing else is tried through it for nothing. */
+async function viaProteus(ctx, url, {method = 'GET', headers, bodyText = null, ms}) {
+  const claim = {u: url, m: method, h: headers, exp: Math.floor(Date.now() / 1000) + 300,
+    ...(bodyText === null ? {} : {b: b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', enc(bodyText))))})};
+  const res = await fetch(`${ctx.proteus.url}/s/${await proteusLink(ctx.proteus.secret, claim)}`, {method, body: bodyText ?? undefined, signal: AbortSignal.timeout(ms)})
+    .catch(() => {throw new Error('Proteus did not answer');});
+  const said = res.status >= 400 ? (await res.clone().text().catch(() => '')).trim().slice(0, 40) : '';
+  const json = /json/i.test(res.headers.get('content-type') ?? '') ? await res.json().catch(() => null) : null;
+  if (res.status >= 400 && !json && !PROTEUS_SAYS.has(said)) throw new Error(`Proteus did not answer (${res.status})`);
+  if (said === 'bad signature' || said === 'expired' || said === 'bad header' || said === 'unknown field') throw new Error(`Proteus: ${said}`);
+  return {res, json, said};
+}
+/* One call to the phone app's API through Proteus: MovieBox's status, its JSON and the token it hands out. */
 let phoneDevice = '';
 async function phoneCall(ctx, host, path, {method = 'GET', params = {}, body = null, token = null} = {}) {
   const ms = Math.min(PHONE_CALL, ctx.deadline - Date.now());
@@ -216,14 +237,7 @@ async function phoneCall(ctx, host, path, {method = 'GET', params = {}, body = n
     'x-client-info': JSON.stringify({...PHONE_APP, os: 'android', os_version: '14', device_id: phoneDevice, install_store: 'official', brand: 'google', model: 'Pixel 8', system_language: 'en', net: 'NETWORK_WIFI', region: 'NG', timezone: 'Africa/Lagos', sp_code: ''}),
     'x-client-status': '0', ...(token ? {authorization: `Bearer ${token}`} : {}),
   };
-  const claim = {u: `${host}${path}${query ? `?${query}` : ''}`, m: method, h: headers, exp: Math.floor(Date.now() / 1000) + 300,
-    ...(bodyText === null ? {} : {b: b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', enc(bodyText))))})};
-  const res = await fetch(`${ctx.proteus.url}/s/${await proteusLink(ctx.proteus.secret, claim)}`, {method, body: bodyText ?? undefined, signal: AbortSignal.timeout(ms)})
-    .catch(() => {throw new Error('Proteus did not answer');});
-  const said = res.status >= 400 ? (await res.clone().text().catch(() => '')).trim().slice(0, 40) : '';
-  const json = /json/i.test(res.headers.get('content-type') ?? '') ? await res.json().catch(() => null) : null;
-  if (res.status >= 400 && !json && !PROTEUS_SAYS.has(said)) throw new Error(`Proteus did not answer (${res.status})`);
-  if (said === 'bad signature' || said === 'expired' || said === 'bad header' || said === 'unknown field') throw new Error(`Proteus: ${said}`);
+  const {res, json, said} = await viaProteus(ctx, `${host}${path}${query ? `?${query}` : ''}`, {method, headers, bodyText, ms});
   let handed = null; try {handed = JSON.parse(res.headers.get('x-user') || '{}').token || null;} catch {handed = null;}
   ctx.said.push(`phone ${path.split('/').pop()} ${res.status}${json && json.code !== 0 ? ` code ${json.code}` : said ? ` ${said}` : ''}`);
   return {status: res.status, json, token: typeof handed === 'string' ? handed : null};
@@ -259,6 +273,82 @@ async function phoneSearch(ctx, keyword) {
     token = await phoneToken(ctx, true);
   }
   throw new Error('the phone app did not answer');
+}
+
+/* ---------- an episode's file sizes, from MovieBox's website through Proteus ---------- */
+/* MovieBox's TV app gives no episode's size (play-info has none, its download list only placeholders), nor its phone app
+   (every size the stand-in's 824,720 bytes). Its website's download list has them all, one call an episode for every
+   resolution (31 Dec 2026: Snowpiercer S1E1's 5 sizes and Breaking Bad S1E1's 4 are the CDN's own byte counts, and the
+   files are play-info's, path for path). It answers every Cloudflare server 403 "invalid region", so it is asked through
+   the person's Proteus, when their link carries one. Playing never waits on that computer: the ask starts with play-info,
+   and the answer goes out without sizes when they aren't in by the time its files are, plus SIZE_GRACE. A late answer
+   carries on and is kept, so the next ask of that episode has its sizes.
+   Kept 7 days per title, season and episode, for everyone, like a title's match: asking again needs no Proteus, and an
+   episode a Proteus link sized shows its size on the plain link too. The website having none (a region it refuses,
+   an episode it lacks) is kept 12 hours; a Proteus that didn't answer isn't kept, so it is asked again next time. */
+const WEB_HOST = 'https://h5.aoneroom.com';
+const WEB_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+/* 300 ms: MovieBox's website answered in 650-900 ms from Lagos (31 Dec), the TV app's play-info and captions take about
+   as long, and both start together, so the sizes are mostly in already; the grace catches the few just behind, at a
+   third of a typical answer at most. SIZE_CALL: the ask's own limit, past the answer. */
+const SIZE_GRACE = 300, SIZE_CALL = 8000;
+/* The website lists a title's files only to a Referer naming the title's page, /movies/<name>-<slug>. The name is
+   anything; the slug is the title's id in base 62 (0-9a-zA-Z), its digits least significant first (31 Dec:
+   352635356375831584, Snowpiercer, is gmpNqcz43q). With another slug, or none, the list is empty. */
+const BASE62 = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+export function webSlug(subjectId) {
+  let n; try {n = BigInt(String(subjectId));} catch {return '';}
+  if (n < 0n) return '';
+  let out = '';
+  do {out += BASE62[Number(n % 62n)]; n /= 62n;} while (n > 0n);
+  return out;
+}
+const sizesKey = (subjectId, se, ep) => `https://pithos.sizes/v1/${subjectId}/${se}/${ep}`;
+/* What the website lists, kept: each file's height, its path on the CDN and its size. No link: the path carries no
+   signature. */
+export const sizesFrom = (downloads) => (Array.isArray(downloads) ? downloads : []).map(one => {
+  let path = ''; try {path = new URL(one.url).pathname;} catch {path = '';}
+  return {p: height(one), path, size: Number(one.size) || 0};
+}).filter(one => one.p && one.size > 0);
+/* A file's size from the website's list of the same title (each dub is a title of its own, so a list is never matched
+   across them): the entry of the same resolution, and when both name a path, the same path, so a file MovieBox has since
+   replaced gets no size rather than the old one's. 0 when none fits. */
+export function sizeOf(file, sizes) {
+  let path = ''; try {path = new URL(file.url).pathname;} catch {path = '';}
+  const same = (sizes ?? []).filter(one => one.p === height(file));
+  return (same.find(one => one.path && one.path === path) ?? (same.length === 1 && (!same[0].path || !path) ? same[0] : null))?.size ?? 0;
+}
+const sizeAsks = new Map();
+async function askWebsite(ctx, subjectId, se, ep) {
+  const started = Date.now(), query = `subjectId=${encodeURIComponent(subjectId)}&se=${se}&ep=${ep}`;
+  const headers = {
+    'user-agent': WEB_UA, accept: 'application/json', 'x-client-info': JSON.stringify({timezone: 'Africa/Lagos'}),
+    referer: `${WEB_HOST}/movies/x-${webSlug(subjectId)}?id=${encodeURIComponent(subjectId)}&type=/movie/detail&detailSe=${se}&detailEp=${ep}&lang=en`,
+  };
+  try {
+    const {res, json} = await viaProteus(ctx, `${WEB_HOST}/wefeed-h5-bff/web/subject/download?${query}`, {headers, ms: SIZE_CALL});
+    if (!json) throw new Error(`Proteus: ${res.status}`);
+    const sizes = res.status === 200 && json.code === 0 ? sizesFrom(json.data?.downloads) : [];
+    await cachePut(sizesKey(subjectId, se, ep), {sizes}, sizes.length ? MATCH_S : NONE_S);
+    return {sizes, from: 'proteus', ms: Date.now() - started, ...(sizes.length ? {} : {said: `website ${res.status}${json.code ? ` code ${json.code}` : ''}`})};
+  } catch (error) {
+    return {failed: String(error?.message ?? error).replace(/https?:\/\/\S+/g, '<url>').slice(0, 40), ms: Date.now() - started};
+  }
+}
+/* An episode's sizes: kept, or asked through Proteus, one ask an episode at a time in each place Pithos runs. Null when
+   there is nothing kept and no Proteus to ask. Never throws. */
+async function sizesFor(ctx, subjectId, se, ep) {
+  const started = Date.now(), kept = await cacheGet(sizesKey(subjectId, se, ep));
+  if (Array.isArray(kept?.sizes)) return {sizes: kept.sizes, from: 'memory', ms: Date.now() - started};
+  if (!ctx.proteus) return null;
+  const key = `${subjectId}:${se}:${ep}`;
+  let pending = sizeAsks.get(key);
+  if (!pending) {
+    pending = askWebsite(ctx, subjectId, se, ep).finally(() => sizeAsks.delete(key));
+    sizeAsks.set(key, pending);
+    later(ctx, pending);
+  }
+  return pending;
 }
 
 /* ---------- title matching ---------- */
@@ -593,7 +683,7 @@ p code {display: inline; padding: 1px 5px} .status {min-height: 22px; margin-top
 </style></head><body><main>
 <h1>Pithos and your Proteus</h1>
 <p>Pithos finds MovieBox films and series through MovieBox’s TV app, and needs nothing else. About 1 title in 100 isn’t listed there, though the TV app plays it. If you run <a href="https://github.com/miraclx/proteus">Proteus</a> on a computer of yours, Pithos can ask MovieBox’s phone app through it for those few titles.</p>
-<p class="muted">Only that one search goes through your computer, once for each title. Video never does. When the computer is asleep or off, Pithos plays everything else as usual.</p>
+<p class="muted">Your link also gets episodes their sizes, from MovieBox’s website. Only those searches go through your computer, once for each title or episode. Video never does. When the computer is asleep or off, Pithos plays everything as usual, without the sizes.</p>
 <div class="card">
 <label for="url">Proteus URL</label><input id="url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://proteus.example.com">
 <label for="secret">Proteus secret</label><input id="secret" type="password" autocomplete="off" spellcheck="false" placeholder="The secret Proteus printed">

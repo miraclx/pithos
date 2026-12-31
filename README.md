@@ -30,8 +30,9 @@ the file's audio language, its resolution and its codec. A dub also says so righ
 even when the original's language is one it doesn't know, like Yoruba. People still see that language in the stream's
 description. Each file also carries its length, and the original's files
 their subtitles in about 14 languages. A film's file carries its size in bytes too, so size limits and bitrate work on
-it. An episode's file goes out with no size: the TV app's download list holds only empty entries for a series (30 Dec),
-and its CDN refuses requests from Cloudflare's servers.
+it. An episode's file carries one when your link has a Proteus (see below), or when someone's has sized that episode
+already; otherwise it goes out with no size. MovieBox's TV and phone apps give no episode's size, and its website,
+which does, refuses Cloudflare's servers.
 
 Pithos sends no headers for apps to add. The CDN answers 429 to a request with a Referer (30 Dec), so a player or proxy
 that adds one will not play.
@@ -41,11 +42,13 @@ flowchart LR
   app[Your app] -- streams? --> pithos[Pithos]
   pithos --> cinemeta[Cinemeta]
   pithos --> tv[MovieBox TV app]
-  pithos -. a title the TV app doesn't list .-> proteus[Your Proteus] --> phone[MovieBox phone app]
+  pithos -. a title the TV app doesn't list, an episode's sizes .-> proteus[Your Proteus]
+  proteus --> phone[MovieBox phone app]
+  proteus --> web[MovieBox website]
   app -- plays --> cdn[MovieBox CDN]
 ```
 
-## Titles the TV app doesn't list
+## Titles the TV app doesn't list, and episode sizes
 
 Some titles are in MovieBox's phone app and website search but in neither the TV app's search nor its browse list,
 though the TV app plays them by their id (30 Dec: "The Wedding Party" (2016), "Friends Sex and Games", "October 1").
@@ -61,9 +64,17 @@ one character it no longer opens. Keep the link to yourself all the same: anyone
 Proteus. Pithos keeps no one's Proteus anywhere else.
 
 With your link, when the TV app has no title of that name (or only a different film of it), Pithos asks MovieBox's
-phone app through your Proteus for the title's id. Then it plays the title from the TV app as usual. Only that one
-search goes through your computer: playing never does, and once a title is found it is kept for 7 days like any
-other, for everyone, so your computer is asked about each title once.
+phone app through your Proteus for the title's id. Then it plays the title from the TV app as usual. Only that
+search and an episode's sizes (below) go through your computer: playing never does, and once a title is found it is
+kept for 7 days like any other, for everyone, so your computer is asked about each title once.
+
+Your link also gets episodes their sizes. MovieBox's website lists every file of an episode with its exact size, one
+call for all of them (31 Dec: Snowpiercer S1E1's five sizes are the CDN's own byte counts), but answers Cloudflare
+"invalid region". So Pithos asks it through your Proteus, at the same time as it asks the TV app for the files, and
+matches each size to the file of the same resolution and path, in the same audio version. Once sized, an episode keeps
+its sizes for 7 days, for everyone, so your computer is asked about each episode once (once for each audio version MovieBox has of it), and an episode it has sized shows
+its sizes on the plain link too. The answer never waits for sizes: when they aren't in 0.3 s after the files are, the
+episode goes out without them, and the sizes it gets later are kept for the next time.
 
 Your computer may be asleep or off. Pithos waits for it about 4 seconds, then answers without the title, and the
 search carries on: if it finds the title, the next time someone opens it, it plays. A Proteus that doesn't answer
@@ -73,7 +84,9 @@ Worker's `CONFIG_KEY` changes) plays as the plain link.
 The Workers log has one line for each title found this way (`"pithos":"phone"`) and one for each title found by
 neither (`"pithos":"miss"`). With a Proteus, the miss line also says why: the phone app hasn't it either (`none`),
 your computer took too long (`slow`), or it didn't answer or turned the secret away (`failed`). Lines from a
-person's link say `"link":"proteus"`, or `"link":"unreadable"` when its token didn't open.
+person's link say `"link":"proteus"`, or `"link":"unreadable"` when its token didn't open. Each episode's lookup line says
+where its sizes came from: `sizes 5 of 5 from proteus 825 ms`, `from memory`, `sizes late` (not in time, kept for next
+time) or `sizes failed` (Proteus didn't answer).
 
 ## Plan B, if the TV app closes
 
