@@ -1,7 +1,6 @@
 /* What a browser sees at /: one page. Pithos says what it is, gives its link and where to put it, and shows what a
-   person will see for a film and an episode. A person who runs Proteus enters theirs and gets a link of their own in
-   the same box, and the preview shows what that link adds. Then how to run Pithos oneself. Apps never see this page:
-   they ask for /manifest.json, or for / without text/html in their Accept (src/index.js). /configure, where Stremio's
+   person will see, with what Proteus adds marked in the same lists. A person who runs Proteus enters theirs and gets a
+   link of their own in the same box. Then how to run Pithos oneself. Apps never see this page: they ask for /manifest.json, or for / without text/html in their Accept (src/index.js). /configure, where Stremio's
    Configure goes, sends the browser here.
    The look: warm greys, one clay colour, a small jar as the mark (a pithos is one), dark or light as the device is set,
    each heading in the margin beside what it heads. The page holds everything it needs: no fonts, scripts or images from
@@ -18,35 +17,30 @@ const MARK_PATHS = (clay, band) => `<path d="M22 12C12 17 7 28 8 41c1 11 9 18 16
 const mark = (size) => `<svg class="mark" width="${size}" height="${size}" viewBox="0 0 64 64" aria-hidden="true">${MARK_PATHS('var(--accent)', 'var(--bg)')}</svg>`;
 const FAVICON = `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">${MARK_PATHS('#c8643a', '#fff')}</svg>`)}`;
 
-/* The preview: what Pithos lists for three titles, on the plain link and on a link with a Proteus. Real answers, 31 Dec
-   2026. Elf: the plain link's first five of fifteen files (a film carries its size on any link). Snowpiercer S2E4: the
-   plain link's English and Hindi files, with no size; the sizes are what MovieBox's website lists for those files. The
-   Wedding Party (2016): the plain link lists nothing (MovieBox's TV app leaves it out of its search and browse list);
-   its rows are streamsOf's titles for the files the TV app gives for the id MovieBox's phone app names (its dub-info:
-   original audio, en), with the sizes of the TV app's download list. Each row: title, size or ''. */
-const PREVIEW = [
-  {id: 'film', tab: 'Elf (2003)',
-    plain: [['2160p · MP4 · H264 · English', '4.6 GB'], ['1080p · MP4 · H264 · English', '2.0 GB'], ['720p · MP4 · H264 · English', '720 MB'], ['1080p · MP4 · H264 · Hindi', '2.1 GB'], ['1080p · MP4 · H264 · Russian', '1.9 GB']],
-    plainNote: '10 more, down to 360p, with Spanish, Latin American and Brazilian dubs. The English files carry subtitles in 14 languages.',
-    proteusNote: 'The same list. A film looks the same on either link.'},
-  {id: 'episode', tab: 'Snowpiercer 2×4',
-    plain: [['2160p · MP4 · H264 · English', ''], ['1080p · MP4 · H264 · English', ''], ['720p · MP4 · H264 · English', ''], ['480p · MP4 · H264 · English', ''], ['360p · MP4 · H264 · English', ''],
-      ['1080p · MP4 · H264 · Hindi', ''], ['720p · MP4 · H264 · Hindi', ''], ['480p · MP4 · H264 · Hindi', '']],
-    proteus: [['2160p · MP4 · H264 · English', '3.0 GB'], ['1080p · MP4 · H264 · English', '583 MB'], ['720p · MP4 · H264 · English', '323 MB'], ['480p · MP4 · H264 · English', '210 MB'], ['360p · MP4 · H264 · English', '140 MB'],
-      ['1080p · MP4 · H264 · Hindi', '1.2 GB'], ['720p · MP4 · H264 · Hindi', '449 MB'], ['480p · MP4 · H264 · Hindi', '164 MB']],
-    plainNote: '6 more in French, Russian and Spanish. An episode shows its sizes here only once someone with Proteus has opened it.',
-    proteusNote: '6 more in French, Russian and Spanish. With sizes, a size limit in your app works on series too.'},
-  {id: 'missing', tab: 'The Wedding Party (2016)',
-    plain: [],
-    proteus: [['1080p · MP4 · H264 · English', '3.3 GB'], ['480p · MP4 · H264 · English', '399 MB']],
-    plainNote: 'Nothing listed. A few titles, like this one, are found only with Proteus.',
-    proteusNote: 'Found and listed like any other title.'},
+/* What you'll see: what Pithos lists, real answers of 31 Dec 2026, and in the With Proteus column what a link with a
+   Proteus adds. Each row: title, size on the plain link ('' when none), size with Proteus (only where it differs).
+   Elf: the first 3 of its 15 files (a film carries its size on any link). Snowpiercer S2E4: the first 3 of its 14 files
+   (English 5, Hindi 3, French 3, Russian 2, Spanish 1), with no size on the plain link; with Proteus, the sizes MovieBox's
+   website lists for those files. The Wedding Party (2016): the plain link lists nothing (MovieBox's TV app leaves it out
+   of its search and browse list); its rows are streamsOf's titles for the files the TV app gives for the id MovieBox's
+   phone app names (its dub-info: original audio, en), with the sizes of the TV app's download list. */
+const SEE = [
+  {id: 'film', caption: '<b>Elf (2003)</b>',
+    rows: [['2160p · MP4 · H264 · English', '4.6 GB'], ['1080p · MP4 · H264 · English', '2.0 GB'], ['720p · MP4 · H264 · English', '720 MB']],
+    note: '12 more, down to 360p, with Hindi, Russian, Spanish and Portuguese dubs.'},
+  {id: 'episode', caption: '<b>Snowpiercer 2×4</b>', proteus: true,
+    rows: [['2160p · MP4 · H264 · English', '', '3.0 GB'], ['1080p · MP4 · H264 · English', '', '583 MB'], ['720p · MP4 · H264 · English', '', '323 MB']],
+    note: '11 more, with Hindi, French, Russian and Spanish dubs.'},
+  {id: 'missing', caption: '<b>The Wedding Party (2016)</b>, listed only with Proteus', proteus: true,
+    rows: [['1080p · MP4 · H264 · English', '', '3.3 GB'], ['480p · MP4 · H264 · English', '', '399 MB']], only: true},
 ];
-const rows = (list) => list.map(([title, size]) => `<div class="row"><i>Pithos</i><span>${title}</span><span${size ? '' : ' class="none"'}>${size || 'no size'}</span></div>`).join('');
-const previewOf = (one) => `<div class="view" data-for="${one.id}">
-<div class="list plain">${rows(one.plain)}<p>${one.plainNote}</p></div>
-<div class="list proteus">${rows(one.proteus ?? one.plain)}<p>${one.proteusNote}</p></div>
-</div>`;
+const listOf = (one) => {
+  const cell = (size, extra) => `<span class="${size ? '' : 'none '}${extra}">${size || (extra ? '' : 'no size')}</span>`;
+  const head = one.proteus && !one.only ? `<div class="row head"><span></span><span class="px">With Proteus</span></div>` : '';
+  const body = one.rows.map(([title, plain, proteus]) => one.only ? `<div class="row"><span>${title}</span><span class="px">${proteus}</span></div>`
+    : `<div class="row${one.proteus ? ' three' : ''}"><span>${title}</span>${cell(plain, '')}${one.proteus ? `<span class="px">${proteus}</span>` : ''}</div>`).join('');
+  return `<figure><figcaption>${one.caption}</figcaption><div class="list" data-for="${one.id}">${head}${body}${one.note ? `<p>${one.note}</p>` : ''}</div></figure>`;
+};
 
 export const stremioWeb = (link) => `https://web.stremio.com/#/addons?addon=${encodeURIComponent(link)}`;
 
@@ -102,30 +96,28 @@ tr:first-child > * {border-top: 0}
 .where td {color: var(--muted)}
 .where td b {color: var(--text)}
 
-.pick {display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 6px 20px; margin: 0 0 10px}
-.pick div {display: flex; flex-wrap: wrap; gap: 4px 16px}
-.pick button {border: 0; background: none; padding: 2px 0; font-size: 15px; color: var(--muted); cursor: pointer; border-bottom: 1.5px solid transparent}
-.pick button[aria-pressed="true"] {color: var(--text); border-bottom-color: var(--accent)}
-.pick .modes {gap: 0; border: 1px solid var(--line); border-radius: 999px; padding: 2px}
-.pick .modes button {font-size: 14px; padding: 3px 12px; border: 0; border-radius: 999px}
-.pick .modes button[aria-pressed="true"] {background: var(--accent); color: var(--accent-ink)}
-.views {max-width: 640px}
-.view, .list {display: none}
-.views[data-title="film"] [data-for="film"], .views[data-title="episode"] [data-for="episode"], .views[data-title="missing"] [data-for="missing"] {display: block}
-.views[data-mode="plain"] .list.plain, .views[data-mode="proteus"] .list.proteus {display: block}
-.list {border: 1px solid var(--line); border-radius: 10px; background: var(--card); padding: 3px 0}
-.views[data-mode="proteus"] .list {border-color: color-mix(in srgb, var(--accent) 45%, var(--line))}
-.row {display: grid; grid-template-columns: 70px minmax(0, 1fr) auto; gap: 12px; padding: 7px 16px; font-size: 15px; font-variant-numeric: tabular-nums}
+.list {border: 1px solid var(--line); border-radius: 10px; background: var(--card); padding: 3px 0; max-width: 640px}
+figure {margin: 0 0 22px}
+figure:last-child {margin-bottom: 0}
+figcaption {margin: 0 0 8px; font-size: 14px; color: var(--muted)}
+figcaption b {color: var(--text)}
+.row {display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; padding: 7px 16px; font-size: 15px; font-variant-numeric: tabular-nums}
 .row + .row {border-top: 1px solid var(--line)}
-.row i {font-style: normal; font-size: 12.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--faint); padding-top: 2px}
 .row span:last-child {color: var(--muted)}
 .row span.none {color: var(--faint); font-style: italic; font-size: 14px}
+.row.three, .row.head {grid-template-columns: minmax(0, 1fr) 64px 92px}
+.row.head + .row {border-top: 0}
+.row.head {padding-top: 6px; padding-bottom: 0}
+.row.head span {font-size: 12.5px}
+.row.head .px {grid-column: 2 / 4; white-space: nowrap}
+.row > span:nth-child(n+2) {text-align: right}
+.row span.px {color: var(--accent)}
 .list p {margin: 0; padding: 9px 16px 7px; font-size: 14px; color: var(--faint)}
 .row + p {border-top: 1px solid var(--line)}
 
 form {margin-top: 20px; display: grid; grid-template-columns: 1fr 1fr; gap: 12px 14px; max-width: 640px}
 label {display: grid; gap: 5px; font-size: 14px; font-weight: 600}
-input {width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--field); color: var(--text); font: 15px/1.3 system-ui, -apple-system, sans-serif}
+input {width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--field); color: var(--text); font: 16px/1.3 system-ui, -apple-system, sans-serif}
 .go {grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; margin-top: 2px}
 .go button {border: 1px solid var(--accent); border-radius: 8px; padding: 10px 18px; background: var(--accent); color: var(--accent-ink); font-weight: 600; cursor: pointer}
 .go button.plainer {border: 0; padding: 0; background: none; color: var(--accent); font-weight: 500; text-decoration: underline; text-underline-offset: 3px}
@@ -143,11 +135,13 @@ footer a {color: var(--faint)}
   .top nav a:not(:last-child) {display: none}
   .intro {padding: 34px 0 26px}
   section {grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 26px 0}
-  .row {grid-template-columns: minmax(0, 1fr) auto; padding: 7px 12px; font-size: 14.5px}
-  .row i {display: none}
+  .row {padding: 7px 12px; font-size: 14.5px; gap: 8px}
+  .row.three, .row.head {grid-template-columns: minmax(0, 1fr) 46px 60px; font-size: 13.5px}
+  .row.three span.none {font-size: 12.5px}
+  pre {padding: 11px 12px; font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere}
   .list p {padding: 9px 12px 7px}
-  .link {flex-direction: column}
-  .link button {padding: 13px}
+  .link code {padding: 10px 12px; font-size: 13.5px}
+  .link button {padding: 0 14px; background: none; color: var(--accent); border-left: 1px solid var(--line)}
   .where th, .where td {display: block; width: auto; padding: 0}
   .where th {padding-top: 12px}
   .where td {padding-bottom: 12px; border-top: 0}
@@ -171,7 +165,7 @@ export function landingPage(origin, version) {
 
 <section class="intro">
 <h1>MovieBox’s films and series, among your other streams.</h1>
-<p>Add Pithos where you watch. Each film or episode you open lists MovieBox’s copies of it, every quality and language it has, best first, playing straight from MovieBox.</p>
+<p>Add Pithos where you watch. Each film or episode lists MovieBox’s copies of it, every quality and language, best first.</p>
 </section>
 
 <section id="add" aria-labelledby="add-h">
@@ -179,12 +173,12 @@ export function landingPage(origin, version) {
 <div>
 <div class="link" id="linkbox"><code id="link">${escapeHtml(origin)}<wbr>/manifest.json</code><button id="copy" type="button">Copy</button></div>
 <p class="said" id="copied" role="status"></p>
-<p class="said" id="yours" hidden>This is your own link, with your Proteus. Keep it to yourself. <button id="plain" type="button">Back to the plain link</button></p>
+<p class="said" id="yours" hidden>Your own link, with your Proteus. Keep it to yourself. <button id="plain" type="button">Back to the plain link</button></p>
 <table class="where">
-<tr><th>Stremio</th><td><a id="open" href="${escapeHtml(link.replace(/^https?:/, 'stremio:'))}">Open in Stremio</a> on a device that has it, or <a id="web" href="${escapeHtml(stremioWeb(link))}">add it in Stremio Web</a>. Pasting the link into the search on <b>Addons</b> works too.</td></tr>
-<tr><th>AIOStreams</th><td>In <b>Addons</b>, choose <b>Add it by URL</b> under the Marketplace and paste the link.</td></tr>
+<tr><th>Stremio</th><td><a id="open" href="${escapeHtml(link.replace(/^https?:/, 'stremio:'))}">Open in Stremio</a>, <a id="web" href="${escapeHtml(stremioWeb(link))}">add it in Stremio Web</a>, or paste the link into the search on <b>Addons</b>.</td></tr>
+<tr><th>AIOStreams</th><td>In <b>Addons</b>, choose <b>Add it by URL</b> under the Marketplace and paste it.</td></tr>
 <tr><th>AIOHub</th><td>In your hub’s sources, paste it under <b>+ Add a source by link</b>.</td></tr>
-<tr><th>Other apps</th><td>Any app that adds Stremio addons by link takes it the same way.</td></tr>
+<tr><th>Other apps</th><td>Any app that adds Stremio addons by link.</td></tr>
 </table>
 </div>
 </section>
@@ -192,53 +186,41 @@ export function landingPage(origin, version) {
 <section id="see" aria-labelledby="see-h">
 <h2 id="see-h">What you’ll see</h2>
 <div>
-<div class="pick">
-<div class="titles" role="group" aria-label="Title">${PREVIEW.map((one, i) => `<button type="button" data-title="${one.id}" aria-pressed="${i === 0}">${one.tab}</button>`).join('')}</div>
-<div class="modes" role="group" aria-label="Link"><button type="button" data-mode="plain" aria-pressed="true">This link</button><button type="button" data-mode="proteus" aria-pressed="false">With Proteus</button></div>
-</div>
-<div class="views" id="views" data-title="film" data-mode="plain">
-${PREVIEW.map(previewOf).join('\n')}
-</div>
+${SEE.map(listOf).join('\n')}
 </div>
 </section>
 
 <section id="proteus" aria-labelledby="proteus-h">
-<h2 id="proteus-h">With Proteus<small>If you run it</small></h2>
+<h2 id="proteus-h">With Proteus</h2>
 <div>
-<p>Run Proteus at home and Pithos gives you more: every episode with its size, and the few titles it would otherwise miss. Enter yours to get a link of your own; <b>With Proteus</b> above shows the difference.</p>
+<p>If you run Proteus, enter its address and secret and the link above becomes yours: episodes get their sizes, and a few more titles show up, as marked above.</p>
 <form id="make" autocomplete="off">
-<label>Proteus URL<input id="url" type="url" inputmode="url" spellcheck="false" placeholder="https://proteus.example.com"></label>
+<label>Proteus address<input id="url" type="url" inputmode="url" spellcheck="false" placeholder="https://proteus.example.com"></label>
 <label>Secret<input id="secret" type="password" spellcheck="false" placeholder="The one Proteus printed"></label>
 <div class="go"><button type="submit">Get my link</button><button id="check" class="plainer" type="button">Test my Proteus</button></div>
 <p class="said" id="status" role="status"></p>
 </form>
-<p class="quiet" style="margin-top: 14px">Video still plays straight from MovieBox, and while that computer is off your link works like the plain one. New to Proteus? <a href="${PROTEUS_REPO}">Get it on GitHub</a>.</p>
+<p class="quiet" style="margin-top: 16px">Video still plays straight from MovieBox. When your Proteus is off, your link works like the plain one. New to Proteus? <a href="${PROTEUS_REPO}">Get it on GitHub</a>.</p>
 </div>
 </section>
 
 <section id="run" aria-labelledby="run-h">
 <h2 id="run-h">Run your own</h2>
 <div>
-<p>Pithos is one small Cloudflare Worker, free to copy under MIT or Apache-2.0. A free Cloudflare account runs it.</p>
+<p>Pithos is one small Cloudflare Worker under MIT or Apache-2.0, and a free Cloudflare account runs it.</p>
 <pre><code><span class="prompt">$ </span>git clone ${PITHOS_REPO}
 <span class="prompt">$ </span>cd pithos
 <span class="prompt">$ </span>npx wrangler deploy</code></pre>
-<p>For your copy to make Proteus links, first give it a <code>CONFIG_KEY</code>, any long random text: <code>npx wrangler secret put CONFIG_KEY</code>. The source and its notes are <a href="${PITHOS_REPO}">on GitHub</a>.</p>
+<p>To make Proteus links, first set a <code>CONFIG_KEY</code> of any long random text: <code>npx wrangler secret put CONFIG_KEY</code>.</p>
 </div>
 </section>
 
 <footer>Pithos v${escapeHtml(version)} · <a href="${PITHOS_REPO}">GitHub</a> · <a href="${PROTEUS_REPO}">Proteus</a> · <a href="${AIOHUB_REPO}">AIOHub</a></footer>
 </main>
 <script>
-const $ = (id) => document.getElementById(id), plain = ${JSON.stringify(link).replace(/</g, '\\u003c')}, views = $('views');
+const $ = (id) => document.getElementById(id), plain = ${JSON.stringify(link).replace(/</g, '\\u003c')};
 let link = plain;
 const show = (text, kind = '', at = $('status')) => {at.textContent = text; at.className = 'said ' + kind;};
-/* The preview: which title, and which link. */
-function pick(kind, value) {
-  views.dataset[kind] = value;
-  for (const button of document.querySelectorAll('[data-' + kind + ']:not(#views)')) button.setAttribute('aria-pressed', String(button.dataset[kind] === value));
-}
-for (const button of document.querySelectorAll('.pick button')) button.onclick = () => button.dataset.title ? pick('title', button.dataset.title) : pick('mode', button.dataset.mode);
 /* The link box, Open in Stremio and Stremio Web always act on the link shown, and the preview follows it. */
 function use(next) {
   link = next;
@@ -249,9 +231,6 @@ function use(next) {
   $('linkbox').classList.toggle('yours', own);
   $('yours').hidden = !own;
   $('copied').textContent = '';
-  document.querySelector('[data-mode="plain"]').textContent = own ? 'The plain link' : 'This link';
-  document.querySelector('[data-mode="proteus"]').textContent = own ? 'Your link' : 'With Proteus';
-  pick('mode', own ? 'proteus' : 'plain');
 }
 $('plain').onclick = () => use(plain);
 $('copy').onclick = async () => {

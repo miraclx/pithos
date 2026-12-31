@@ -242,10 +242,11 @@ try {
   // One link on the page: the Proteus form makes a person's own link in its place, through the page's own endpoints.
   assert.equal(landingHtml.match(/<code id="link">/g)?.length, 1, 'one link box');
   assert.ok(landingHtml.includes("'/configure/link'") && landingHtml.includes("'/configure/check'") && landingHtml.includes('id="proteus"'));
-  assert.match(landingHtml, /If you run it/, 'Proteus reads as an extra');
+  assert.match(landingHtml, /If you run Proteus/, 'Proteus reads as an extra');
   // The preview: each title on this link and with Proteus, and a title only Proteus finds lists nothing on the plain link.
   for (const id of ['film', 'episode', 'missing']) assert.ok(landingHtml.includes(`data-for="${id}"`), id);
-  assert.ok(landingHtml.includes('data-mode="proteus"') && landingHtml.includes('no size'));
+  assert.ok(landingHtml.includes('3.0 GB') && landingHtml.includes('no size') && landingHtml.includes('The Wedding Party (2016)'), 'what Proteus adds');
+  assert.ok(!landingHtml.includes('data-mode'), 'no switch: the Proteus previews show only what changes');
   assert.ok(landingHtml.includes(`v${manifest.version}`), 'the page says the version it serves');
   const copy = landingHtml.replace(/<script>[\s\S]*?<\/script>/, '');
   assert.ok(!landingHtml.includes('\u2014') && !copy.includes("'s ") && !copy.includes("n't"), 'no em dashes, curly apostrophes in the copy');

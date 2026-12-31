@@ -9,7 +9,7 @@ import {landingPage} from './pages.js';
 
 const MANIFEST = {
   id: 'org.aiohub.pithos',
-  version: '2.3.2',
+  version: '2.3.3',
   name: 'Pithos',
   description: 'MovieBox streams for Stremio.',
   resources: ['stream'],
