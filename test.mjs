@@ -242,7 +242,10 @@ try {
   // One link on the page: the Proteus form makes a person's own link in its place, through the page's own endpoints.
   assert.equal(landingHtml.match(/<code id="link">/g)?.length, 1, 'one link box');
   assert.ok(landingHtml.includes("'/configure/link'") && landingHtml.includes("'/configure/check'") && landingHtml.includes('id="proteus"'));
-  assert.match(landingHtml, /The link above is all most people need/, 'Proteus reads as an extra');
+  assert.match(landingHtml, /If you run it/, 'Proteus reads as an extra');
+  // The preview: each title on this link and with Proteus, and a title only Proteus finds lists nothing on the plain link.
+  for (const id of ['film', 'episode', 'missing']) assert.ok(landingHtml.includes(`data-for="${id}"`), id);
+  assert.ok(landingHtml.includes('data-mode="proteus"') && landingHtml.includes('no size'));
   assert.ok(landingHtml.includes(`v${manifest.version}`), 'the page says the version it serves');
   const copy = landingHtml.replace(/<script>[\s\S]*?<\/script>/, '');
   assert.ok(!landingHtml.includes('\u2014') && !copy.includes("'s ") && !copy.includes("n't"), 'no em dashes, curly apostrophes in the copy');
@@ -370,7 +373,7 @@ try {
   // Check Proteus: the same id-only lookup, through the Proteus given; each failure said in plain words.
   const check = async (body) => (await post('/configure/check', body)).json();
   answer = await check({url: 'https://proteus.test', secret: SECRET});
-  assert.deepEqual([answer.ok, /ready/.test(answer.message)], [true, true]);
+  assert.deepEqual([answer.ok, /works/.test(answer.message)], [true, true]);
   assert.match((await check({url: 'https://proteus.test', secret: 'wrong'})).message, /turned this secret away/);
   proteus = 'down';
   assert.match((await check({url: 'https://proteus.test', secret: SECRET})).message, /didn’t answer at that URL/);

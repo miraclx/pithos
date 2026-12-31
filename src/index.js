@@ -661,7 +661,7 @@ async function checkProteus(proteus, said = []) {
   try {
     const items = await phoneSearch({proteus, said, deadline: Date.now() + 15000}, 'elf');
     return items.some(item => item?.subjectId)
-      ? {ok: true, message: 'Proteus is ready: it took the secret and found a title on MovieBox’s phone app.'}
+      ? {ok: true, message: 'Your Proteus works: Pithos found a title through it.'}
       : {ok: false, message: 'Proteus answered, but MovieBox’s phone app found nothing. Try again in a few minutes.'};
   } catch (error) {
     const said = String(error?.message ?? error);

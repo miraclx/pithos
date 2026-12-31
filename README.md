@@ -59,8 +59,8 @@ In a sample of 278 titles, 3 were found this way only. The phone app's API refus
 
 [Proteus](https://github.com/miraclx/proteus) can. It is a small relay you run on a computer of yours, on a network
 MovieBox answers. Open [pithos.miraclx.workers.dev](https://pithos.miraclx.workers.dev#proteus) (**Configure** on Pithos in Stremio
-goes there too), enter the URL and secret Proteus printed under **Your Proteus**, press **Check Proteus first** to see
-it find a title, then **Put it in my link**. The link at the top of the page becomes yours, and its Copy, Open in
+goes there too), enter the URL and secret Proteus printed under **With Proteus**, press **Test my Proteus** to see
+it find a title, then **Get my link**. The link at the top of the page becomes yours, and its Copy, Open in
 Stremio and Stremio Web buttons act on it. It looks like `https://pithos.miraclx.workers.dev/c/<token>/manifest.json`;
 add it in place of the plain one.
 The token is your Proteus URL and secret, sealed so that no one holding the link can read them, and changed by even
