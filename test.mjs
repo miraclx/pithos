@@ -236,10 +236,16 @@ try {
   assert.equal(landing.headers.get('vary'), 'Accept');
   const landingHtml = await landing.text();
   assert.ok(landingHtml.includes('https://pithos.test/manifest.json'), 'the install link is this Pithos’s');
-  assert.ok(landingHtml.includes('href="stremio://pithos.test/manifest.json"'), 'Stremio’s install button');
-  assert.ok(landingHtml.includes('https://github.com/miraclx/pithos') && landingHtml.includes('https://github.com/miraclx/proteus') && landingHtml.includes('href="/configure"'));
+  assert.ok(landingHtml.includes('href="stremio://pithos.test/manifest.json"'), 'Open in Stremio');
+  assert.ok(landingHtml.includes(`href="https://web.stremio.com/#/addons?addon=${encodeURIComponent('https://pithos.test/manifest.json')}"`), 'Stremio Web');
+  assert.ok(landingHtml.includes('https://github.com/miraclx/pithos') && landingHtml.includes('https://github.com/miraclx/proteus'));
+  // One link on the page: the Proteus form makes a person's own link in its place, through the page's own endpoints.
+  assert.equal(landingHtml.match(/<code id="link">/g)?.length, 1, 'one link box');
+  assert.ok(landingHtml.includes("'/configure/link'") && landingHtml.includes("'/configure/check'") && landingHtml.includes('id="proteus"'));
+  assert.match(landingHtml, /The link above is all most people need/, 'Proteus reads as an extra');
   assert.ok(landingHtml.includes(`v${manifest.version}`), 'the page says the version it serves');
-  assert.ok(!landingHtml.includes('\u2014') && !landingHtml.includes("'s ") , 'no em dashes, curly apostrophes in the copy');
+  const copy = landingHtml.replace(/<script>[\s\S]*?<\/script>/, '');
+  assert.ok(!landingHtml.includes('\u2014') && !copy.includes("'s ") && !copy.includes("n't"), 'no em dashes, curly apostrophes in the copy');
   for (const accept of [undefined, '*/*', 'application/json', 'application/json, text/plain, */*']) {
     const res = await root(accept);
     assert.match(res.headers.get('content-type'), /^application\/json/, `an app (${accept ?? 'no Accept'}) gets the manifest at /`);
@@ -266,13 +272,13 @@ try {
     assert.equal(await sealProteus(ENV, {url: bad, secret: SECRET}), null, bad);
   assert.equal(await sealProteus(ENV, {url: 'https://proteus.test', secret: ''}), null);
   assert.equal(await sealProteus({}, {url: 'https://proteus.test', secret: SECRET}), null, 'no CONFIG_KEY, no links');
-  // The page: plain words, no em dashes, no link or secret in it.
-  const page = await (await worker.fetch(new Request('https://pithos.test/configure'), ENV)).text();
-  assert.match(page, /Check Proteus/); assert.match(page, /Make my install link/);
-  assert.match(page, /Pithos plays MovieBox films and series by itself/, 'Proteus reads as an extra');
-  assert.ok(!page.includes('\u2014'), 'no em dashes');
-  assert.equal((await worker.fetch(new Request(`https://pithos.test/c/${PROTEUS}/configure`), ENV)).status, 200, "Stremio's Configure on a link");
-  assert.ok(!(await (await worker.fetch(new Request(`https://pithos.test/c/${PROTEUS}/configure`), ENV)).text()).includes('proteus.test'), 'the page never shows the Proteus a link carries');
+  // Stremio's Configure, on the plain link or a person's own: the page at /, at its Proteus part, never carrying the token.
+  for (const at of ['/configure', `/c/${PROTEUS}/configure`]) {
+    const res = await worker.fetch(new Request(`https://pithos.test${at}`, {headers: {accept: BROWSER}}), ENV);
+    assert.equal(res.status, 302, at);
+    assert.equal(res.headers.get('location'), '/#proteus', `${at} goes to the page, without the link's token`);
+  }
+  assert.ok(!landingHtml.includes('proteus.test'), 'the page never shows a Proteus');
   const post = (path, body, env = ENV) => worker.fetch(new Request(`https://pithos.test${path}`, {method: 'POST', body: JSON.stringify(body)}), env);
   let made = await post('/configure/link', {url: 'https://proteus.test', secret: SECRET});
   let answer = await made.json();

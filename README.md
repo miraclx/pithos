@@ -5,8 +5,8 @@ it, one per quality, best first. Each is a plain link your app plays straight fr
 
 Add `https://pithos.miraclx.workers.dev/manifest.json` to Stremio, as a custom addon in AIOStreams, or under
 **+ Add a source by link** in AIOHub. There is nothing to set up. Open
-[pithos.miraclx.workers.dev](https://pithos.miraclx.workers.dev) in a browser for an Install in Stremio button and
-the steps for each app; apps asking the same address get the manifest. If you run Proteus, you can also make a link
+[pithos.miraclx.workers.dev](https://pithos.miraclx.workers.dev) in a browser for the link with a Copy button, Open in
+Stremio and Stremio Web, and the steps for each app; apps asking the same address get the manifest. If you run Proteus, you can also make a link
 of your own that finds a few more titles and sizes every episode (see below).
 
 ## How it works
@@ -58,9 +58,11 @@ In a sample of 278 titles, 3 were found this way only. The phone app's API refus
 (403), and the website's API refuses Cloudflare (429), so Pithos can't search them from where it runs.
 
 [Proteus](https://github.com/miraclx/proteus) can. It is a small relay you run on a computer of yours, on a network
-MovieBox answers. Open `https://pithos.miraclx.workers.dev/configure` (or **Configure** on Pithos in Stremio), enter
-the URL and secret Proteus printed, press **Check Proteus** to see it find a title, then **Make my install link**.
-Your link looks like `https://pithos.miraclx.workers.dev/c/<token>/manifest.json`; add it in place of the plain one.
+MovieBox answers. Open [pithos.miraclx.workers.dev](https://pithos.miraclx.workers.dev#proteus) (**Configure** on Pithos in Stremio
+goes there too), enter the URL and secret Proteus printed under **Your Proteus**, press **Check Proteus first** to see
+it find a title, then **Put it in my link**. The link at the top of the page becomes yours, and its Copy, Open in
+Stremio and Stremio Web buttons act on it. It looks like `https://pithos.miraclx.workers.dev/c/<token>/manifest.json`;
+add it in place of the plain one.
 The token is your Proteus URL and secret, sealed so that no one holding the link can read them, and changed by even
 one character it no longer opens. Keep the link to yourself all the same: anyone with it can make Pithos ask your
 Proteus. Pithos keeps no one's Proteus anywhere else.
@@ -111,8 +113,8 @@ A free Cloudflare account runs it:
     npx wrangler secret put CONFIG_KEY
     npx wrangler deploy
 
-`CONFIG_KEY` is any long random text. It seals the links people make on `/configure`; without it Pithos works, and
-`/configure` can't make links.
+`CONFIG_KEY` is any long random text. It seals the Proteus links people make on the page; without it Pithos works,
+and the page can't make those links.
 
 ## Contributing
 

@@ -5,18 +5,19 @@
    is looked up in MovieBox's phone app through the person's own Proteus, when their link carries one; its files still come
    from the TV app. The same Proteus asks MovieBox's website for an episode's file sizes, which no app of MovieBox gives. */
 
-import {configurePage, landingPage} from './pages.js';
+import {landingPage} from './pages.js';
 
 const MANIFEST = {
   id: 'org.aiohub.pithos',
-  version: '2.3.1',
+  version: '2.3.2',
   name: 'Pithos',
   description: 'MovieBox streams for Stremio.',
   resources: ['stream'],
   types: ['movie', 'series'],
   idPrefixes: ['tt'],
   catalogs: [],
-  // Stremio's Configure opens /configure, where a person who runs Proteus makes their own link. The same on every link.
+  // Stremio's Configure opens /configure, which sends the browser to the Proteus part of the page at /, where a person
+  // who runs Proteus makes their own link. The same on every link.
   behaviorHints: {configurable: true, configurationRequired: false},
 };
 
@@ -179,7 +180,7 @@ async function cinemeta(ctx, type, imdbId) {
 /* ---------- MovieBox's phone app, through Proteus, for a title the TV app doesn't list ---------- */
 /* About 1 title in 100 is in neither the TV app's search nor its browse list, though the TV app plays it by its id (30 Dec
    2026: "The Wedding Party" (2016), "Friends Sex and Games"). The phone app's search lists them, but its API turns away
-   Cloudflare (440) and GitHub (403). So when a person's link carries their Proteus (made on /configure), a
+   Cloudflare (440) and GitHub (403). So when a person's link carries their Proteus (made on the page at /), a
    title the TV app misses is searched for there, through Proteus, on a computer MovieBox answers. Only
    the search goes through it: the title's id comes back, and its files come from the TV app as always, so playing never
    needs that computer. Without a Proteus, a miss is a miss. */
@@ -602,7 +603,7 @@ export async function streamsFor(ctx, type, id) {
 }
 
 /* ---------- a person's own Proteus, sealed in their install link ---------- */
-/* Pithos is shared, so it keeps no one's Proteus. A person who runs one makes their own link on /configure:
+/* Pithos is shared, so it keeps no one's Proteus. A person who runs one makes their own link on the page at /:
    /c/<token>/manifest.json. The token is their Proteus URL and secret, sealed with the Worker's CONFIG_KEY: AES-256-GCM
    (a key from SHA-256 of CONFIG_KEY, a random 12-byte nonce), base64url of the nonce and the sealed bytes. GCM is
    authenticated, so a token changed by one bit doesn't open, and no one holding the link can read the Proteus out of
@@ -699,7 +700,9 @@ export default {
     }
     if (request.method !== 'GET' && request.method !== 'HEAD') return json({error: 'Method not allowed'}, 405);
     if (path === '/healthz') return new Response('ok');
-    if (path === '/configure') return html(configurePage(url.origin));
+    /* Stremio's Configure, on the plain link or a person's own: the page at /, at its Proteus part. To the origin's /,
+       so a link's token never reaches the page. */
+    if (path === '/configure') return new Response(null, {status: 302, headers: {location: '/#proteus', 'cache-control': 'no-store'}});
     /* / is the manifest for apps and the landing page for a browser opening it: a browser's Accept names text/html,
        an app's asks for anything or for JSON (Stremio's and AIOStreams's fetches). /manifest.json is the manifest for
        everyone, and a person's own link stays the manifest at its /, so the page, which shows the plain link, never
