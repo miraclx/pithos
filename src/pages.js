@@ -204,7 +204,7 @@ ${jar('jar-hero')}
 </ul></div>
 <div class="card with"><h3>Your Proteus link</h3><ul>
 <li>Everything the plain link has</li>
-<li class="plus"><span>The few titles the TV app leaves out<small>About 1 title in 100, found through MovieBox’s phone app</small></span></li>
+<li class="plus"><span>The few titles the TV app leaves out<small>Found through MovieBox’s phone app</small></span></li>
 <li class="plus"><span>Sizes for every episode<small>From MovieBox’s website, so size limits work on series too</small></span></li>
 </ul></div>
 </div>
