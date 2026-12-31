@@ -31,7 +31,7 @@ const SEE = [
   {id: 'episode', caption: '<b>Snowpiercer 2×4</b>', proteus: true,
     rows: [['2160p · MP4 · H264 · English', '', '3.0 GB'], ['1080p · MP4 · H264 · English', '', '583 MB'], ['720p · MP4 · H264 · English', '', '323 MB']],
     note: '11 more, with Hindi, French, Russian and Spanish dubs.'},
-  {id: 'missing', caption: '<b>The Wedding Party (2016)</b>, listed only with Proteus', proteus: true,
+  {id: 'missing', caption: '<b>The Wedding Party (2016)</b> <span class="px">Only with Proteus</span>', proteus: true,
     rows: [['1080p · MP4 · H264 · English', '', '3.3 GB'], ['480p · MP4 · H264 · English', '', '399 MB']], only: true},
 ];
 const listOf = (one) => {
@@ -101,6 +101,7 @@ figure {margin: 0 0 22px}
 figure:last-child {margin-bottom: 0}
 figcaption {margin: 0 0 8px; font-size: 14px; color: var(--muted)}
 figcaption b {color: var(--text)}
+figcaption .px {margin-left: 6px; font-size: 12.5px; color: var(--accent)}
 .row {display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; padding: 7px 16px; font-size: 15px; font-variant-numeric: tabular-nums}
 .row + .row {border-top: 1px solid var(--line)}
 .row span:last-child {color: var(--muted)}
