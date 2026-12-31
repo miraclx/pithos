@@ -4,8 +4,10 @@ Watch MovieBox films and series in Stremio, AIOStreams or AIOHub. Open a title, 
 it, one per quality, best first. Each is a plain link your app plays straight from MovieBox.
 
 Add `https://pithos.miraclx.workers.dev/manifest.json` to Stremio, as a custom addon in AIOStreams, or under
-**+ Add a source by link** in AIOHub. There is nothing to set up. If you run Proteus, you can also make a link of
-your own that finds a few more titles (see below).
+**+ Add a source by link** in AIOHub. There is nothing to set up. Open
+[pithos.miraclx.workers.dev](https://pithos.miraclx.workers.dev) in a browser for an Install in Stremio button and
+the steps for each app; apps asking the same address get the manifest. If you run Proteus, you can also make a link
+of your own that finds a few more titles and sizes every episode (see below).
 
 ## How it works
 
@@ -103,6 +105,9 @@ run live` checks a deployed one.
 
 ## Run your own
 
+A free Cloudflare account runs it:
+
+    git clone https://github.com/miraclx/pithos && cd pithos
     npx wrangler secret put CONFIG_KEY
     npx wrangler deploy
 

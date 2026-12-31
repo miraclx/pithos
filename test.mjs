@@ -228,6 +228,31 @@ try {
   assert.deepEqual(await get('/manifest.json', PROTEUS), manifest);
   assert.deepEqual(await get('/manifest.json', 'old-token_1'), manifest);
 
+  // ---------- / : the landing page for a browser, the manifest for an app ----------
+  const BROWSER = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
+  const root = (accept, link) => worker.fetch(new Request(`https://pithos.test${link ? `/c/${link}` : ''}/`, accept === undefined ? {} : {headers: {accept}}), ENV);
+  const landing = await root(BROWSER);
+  assert.match(landing.headers.get('content-type'), /^text\/html/);
+  assert.equal(landing.headers.get('vary'), 'Accept');
+  const landingHtml = await landing.text();
+  assert.ok(landingHtml.includes('https://pithos.test/manifest.json'), 'the install link is this Pithos’s');
+  assert.ok(landingHtml.includes('href="stremio://pithos.test/manifest.json"'), 'Stremio’s install button');
+  assert.ok(landingHtml.includes('https://github.com/miraclx/pithos') && landingHtml.includes('https://github.com/miraclx/proteus') && landingHtml.includes('href="/configure"'));
+  assert.ok(landingHtml.includes(`v${manifest.version}`), 'the page says the version it serves');
+  assert.ok(!landingHtml.includes('\u2014') && !landingHtml.includes("'s ") , 'no em dashes, curly apostrophes in the copy');
+  for (const accept of [undefined, '*/*', 'application/json', 'application/json, text/plain, */*']) {
+    const res = await root(accept);
+    assert.match(res.headers.get('content-type'), /^application\/json/, `an app (${accept ?? 'no Accept'}) gets the manifest at /`);
+    assert.deepEqual(await res.json(), manifest);
+    assert.equal(res.headers.get('access-control-allow-origin'), '*');
+  }
+  const manifestRes = await worker.fetch(new Request('https://pithos.test/manifest.json', {headers: {accept: BROWSER}}), ENV);
+  assert.match(manifestRes.headers.get('content-type'), /^application\/json/, '/manifest.json is the manifest, even to a browser');
+  assert.deepEqual(await manifestRes.json(), manifest);
+  assert.equal(manifestRes.headers.get('access-control-allow-origin'), '*');
+  assert.deepEqual(await (await root(BROWSER, PROTEUS)).json(), manifest, 'a person’s own link stays the manifest at its /');
+  assert.equal(manifest.version, JSON.parse((await import('node:fs')).readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version, 'one version');
+
   // ---------- A person's link: their Proteus, sealed ----------
   assert.match(PROTEUS, /^[A-Za-z0-9_-]+$/);
   assert.ok(!Buffer.from(PROTEUS, 'base64url').toString('latin1').includes('proteus.test'), 'the link does not show the Proteus');
@@ -244,6 +269,7 @@ try {
   // The page: plain words, no em dashes, no link or secret in it.
   const page = await (await worker.fetch(new Request('https://pithos.test/configure'), ENV)).text();
   assert.match(page, /Check Proteus/); assert.match(page, /Make my install link/); assert.match(page, /1 title in 100/);
+  assert.match(page, /Pithos plays MovieBox films and series by itself/, 'Proteus reads as an extra');
   assert.ok(!page.includes('\u2014'), 'no em dashes');
   assert.equal((await worker.fetch(new Request(`https://pithos.test/c/${PROTEUS}/configure`), ENV)).status, 200, "Stremio's Configure on a link");
   assert.ok(!(await (await worker.fetch(new Request(`https://pithos.test/c/${PROTEUS}/configure`), ENV)).text()).includes('proteus.test'), 'the page never shows the Proteus a link carries');

@@ -5,9 +5,11 @@
    is looked up in MovieBox's phone app through the person's own Proteus, when their link carries one; its files still come
    from the TV app. The same Proteus asks MovieBox's website for an episode's file sizes, which no app of MovieBox gives. */
 
+import {configurePage, landingPage} from './pages.js';
+
 const MANIFEST = {
   id: 'org.aiohub.pithos',
-  version: '2.3.0',
+  version: '2.3.1',
   name: 'Pithos',
   description: 'MovieBox streams for Stremio.',
   resources: ['stream'],
@@ -666,57 +668,7 @@ async function checkProteus(proteus, said = []) {
   }
 }
 
-const escapeHtml = (value) => String(value).replace(/[&<>"']/g, ch => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[ch]));
-/* The page: no link, Proteus details or secret are ever put in it. */
-const configurePage = (origin) => `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><title>Pithos: add your Proteus</title>
-<style>
-:root {color-scheme: light dark; --bg: #0d0e12; --card: #171922; --line: #2a2e3d; --text: #eef0f6; --muted: #9aa1b5; --accent: #7c9cff; --ok: #6fd39b; --bad: #ff8a8a; --btn: #24283a; --field: #10121a}
-@media (prefers-color-scheme: light) {:root {--bg: #f5f6fa; --card: #fff; --line: #dde1ea; --text: #181b24; --muted: #5f677c; --accent: #365fd6; --ok: #197a4c; --bad: #b32626; --btn: #eef1f7; --field: #fff}}
-* {box-sizing: border-box} body {margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, -apple-system, Segoe UI, sans-serif}
-main {max-width: 720px; margin: 0 auto; padding: 32px 20px 48px} h1 {font-size: 30px; margin: 0 0 8px} p {margin: 8px 0} .muted {color: var(--muted); font-size: 14px}
-.card {background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; margin: 16px 0}
-label {display: block; font-weight: 600; font-size: 14px; margin: 12px 0 5px} input {width: 100%; padding: 11px 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--field); color: var(--text); font: inherit}
-.actions {display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 16px} button, .button {padding: 10px 15px; border-radius: 9px; border: 1px solid var(--line); background: var(--btn); color: var(--text); font: inherit; font-size: 14px; font-weight: 600; text-decoration: none; cursor: pointer}
-.primary {background: var(--accent); border-color: var(--accent); color: #fff} button:disabled {opacity: .55} code {display: block; overflow-wrap: anywhere; padding: 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--field); font: 13px/1.45 ui-monospace, Menlo, monospace}
-p code {display: inline; padding: 1px 5px} .status {min-height: 22px; margin-top: 10px; font-size: 14px; color: var(--muted)} .ok {color: var(--ok)} .bad {color: var(--bad)} a {color: var(--accent)} [hidden] {display: none}
-</style></head><body><main>
-<h1>Pithos and your Proteus</h1>
-<p>Pithos finds MovieBox films and series through MovieBox’s TV app, and needs nothing else. About 1 title in 100 isn’t listed there, though the TV app plays it. If you run <a href="https://github.com/miraclx/proteus">Proteus</a> on a computer of yours, Pithos can ask MovieBox’s phone app through it for those few titles.</p>
-<p class="muted">Your link also gets episodes their sizes, from MovieBox’s website. Only those searches go through your computer, once for each title or episode. Video never does. When the computer is asleep or off, Pithos plays everything as usual, without the sizes.</p>
-<div class="card">
-<label for="url">Proteus URL</label><input id="url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://proteus.example.com">
-<label for="secret">Proteus secret</label><input id="secret" type="password" autocomplete="off" spellcheck="false" placeholder="The secret Proteus printed">
-<p class="muted">Proteus also keeps it in <code>~/.config/proteus/secret</code> on that computer.</p>
-<div class="actions"><button id="check" type="button">Check Proteus</button><button id="make" type="button" class="primary">Make my install link</button></div>
-<div id="status" class="status" role="status"></div>
-</div>
-<div id="done" class="card" hidden>
-<p>Your install link. Add it in Stremio, or paste it into AIOStreams or AIOHub in place of the plain one. Keep it to yourself: it carries your Proteus, sealed.</p>
-<code id="link"></code>
-<div class="actions"><a id="install" class="button primary" href="#">Install in Stremio</a><button id="copy" type="button">Copy link</button></div>
-</div>
-<p class="muted">Without a Proteus, use the plain link: <code>${escapeHtml(origin)}/manifest.json</code></p>
-</main><script>
-const $ = (id) => document.getElementById(id), status = $('status');
-const say = (text, kind = '') => {status.textContent = text; status.className = 'status ' + kind;};
-const ask = async (path) => {
-  const res = await fetch(path, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({url: $('url').value, secret: $('secret').value})});
-  return res.json().catch(() => ({ok: false, message: 'Pithos didn’t answer. Try again.'}));
-};
-async function run(button, path, waiting, then) {
-  button.disabled = true; say(waiting);
-  try {const got = await ask(path); say(got.message ?? '', got.ok ? 'ok' : 'bad'); if (got.ok && then) then(got);}
-  catch {say('Pithos didn’t answer. Try again.', 'bad');}
-  finally {button.disabled = false;}
-}
-$('check').onclick = () => run($('check'), '/configure/check', 'Asking MovieBox through your Proteus…');
-$('make').onclick = () => run($('make'), '/configure/link', 'Making your link…', (got) => {
-  $('link').textContent = got.link; $('install').href = got.link.replace(/^https?:/, 'stremio:'); $('done').hidden = false;
-});
-$('copy').onclick = () => navigator.clipboard.writeText($('link').textContent).then(() => say('Copied.', 'ok'));
-</script></body></html>`;
-const html = (body) => new Response(body, {headers: {'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY'}});
+const html = (body, extra = {}) => new Response(body, {headers: {'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY', ...extra}});
 /* What the page sends: a Proteus URL and secret, as JSON, small. */
 async function proteusFrom(request) {
   const text = await request.text().catch(() => '');
@@ -728,7 +680,7 @@ async function proteusFrom(request) {
   return {proteus: {url, secret}};
 }
 
-const json = (body, status = 200) => new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*', 'cache-control': 'no-store'}});
+const json = (body, status = 200, extra = {}) => new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*', 'cache-control': 'no-store', ...extra}});
 /* The page's own answers: same origin only, so no other site can use this Worker to reach a Proteus. */
 const pageJson = (body, status = 200) => new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store'}});
 export default {
@@ -748,7 +700,13 @@ export default {
     if (request.method !== 'GET' && request.method !== 'HEAD') return json({error: 'Method not allowed'}, 405);
     if (path === '/healthz') return new Response('ok');
     if (path === '/configure') return html(configurePage(url.origin));
-    if (path === '/' || path === '/manifest.json') return json(MANIFEST);
+    /* / is the manifest for apps and the landing page for a browser opening it: a browser's Accept names text/html,
+       an app's asks for anything or for JSON (Stremio's and AIOStreams's fetches). /manifest.json is the manifest for
+       everyone, and a person's own link stays the manifest at its /, so the page, which shows the plain link, never
+       stands in for theirs. Vary, so nothing in between keeps one answer for the other. */
+    if (path === '/' && !linked && /\btext\/html\b/i.test(request.headers.get('accept') ?? '')) return html(landingPage(url.origin, MANIFEST.version), {vary: 'Accept'});
+    if (path === '/') return json(MANIFEST, 200, {vary: 'Accept'});
+    if (path === '/manifest.json') return json(MANIFEST);
     const match = /^\/stream\/(movie|series)\/(tt\d+(?::\d+:\d+)?)\.json$/.exec(decodeURIComponent(path));
     if (!match) return json({error: 'Not found'}, 404);
     const started = Date.now();
