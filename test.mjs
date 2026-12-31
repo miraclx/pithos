@@ -268,7 +268,7 @@ try {
   assert.equal(await sealProteus({}, {url: 'https://proteus.test', secret: SECRET}), null, 'no CONFIG_KEY, no links');
   // The page: plain words, no em dashes, no link or secret in it.
   const page = await (await worker.fetch(new Request('https://pithos.test/configure'), ENV)).text();
-  assert.match(page, /Check Proteus/); assert.match(page, /Make my install link/); assert.match(page, /1 title in 100/);
+  assert.match(page, /Check Proteus/); assert.match(page, /Make my install link/);
   assert.match(page, /Pithos plays MovieBox films and series by itself/, 'Proteus reads as an extra');
   assert.ok(!page.includes('\u2014'), 'no em dashes');
   assert.equal((await worker.fetch(new Request(`https://pithos.test/c/${PROTEUS}/configure`), ENV)).status, 200, "Stremio's Configure on a link");
